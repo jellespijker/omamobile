@@ -1,0 +1,20 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+./build "$tmp/build"
+./install "$tmp/root" "$tmp/build"
+[[ -x $tmp/root/usr/bin/reboot-to ]]
+[[ -x $tmp/root/usr/bin/omamobile-setup-system ]]
+[[ -f $tmp/root/usr/lib/systemd/network/20-usb-gadget.network ]]
+[[ -L $tmp/root/etc/systemd/system/systemd-firstboot.service ]]
+[[ -f $tmp/root/etc/pacman.d/omamobile-mirrorlist ]]
+[[ -f $tmp/root/usr/share/uwsm/env.d/20-omamobile-r0s-graphics ]]
+grep -q 'KeepConfiguration=yes' "$tmp/root/usr/lib/systemd/network/20-usb-gadget.network"
+if [[ -f ../../device/r0s/device.conf ]]; then
+  cmp -s device.conf ../../device/r0s/device.conf || { echo "not ok - device.conf drifted from descriptor" >&2; exit 1; }
+fi
+grep -q '^PACKAGE=omamobile-device-r0s$' "$tmp/root/usr/share/omamobile/device.conf"
+echo "ok - omamobile-device-r0s"

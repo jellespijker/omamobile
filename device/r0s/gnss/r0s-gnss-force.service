@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+# Keep the Galaxy S22 GNSS stack running with no GeoClue client (tests:
+# "systemctl start r0s-gnss-force", then read the client's log with
+# "journalctl -u r0s-gnss"). Stop it to let the stack go.
+[Unit]
+Description=Galaxy S22 GNSS, kept running for tests
+Requires=r0s-gnss.service
+After=r0s-gnss.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true

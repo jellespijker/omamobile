@@ -1,0 +1,41 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# install-r0s-gnss: install the Galaxy S22 GNSS stack from an r0s-gnss bundle
+# directory (made on the laptop, see device/r0s/GNSS.md) on the phone. Run
+# as root from the bundle directory. It installs files only: nothing is
+# started or enabled.
+#
+#   ./install-r0s-gnss
+#
+# Layout installed:
+#   /usr/lib/omamobile-vendor/omamobile-vendor-chroot   the runner (omamobile-gnss)
+#   /usr/lib/omamobile-vendor/omamobile-gnss-nmea       the NMEA bridge (omamobile-gnss)
+#   /usr/lib/omamobile-vendor/omamobile-fp-shim.so      the bionic preload shim
+#   /usr/lib/omamobile-vendor/r0s-gnss-hidl-client      the HAL client
+#   /usr/lib/omamobile-vendor/profiles/gnss-r0s.conf
+#   /usr/lib/omamobile-vendor/gnss-r0s/{root,props.conf} the stock image (local only)
+#   /etc/systemd/system/r0s-gnss{,-nmea}.service, r0s-gnss-nmea.socket
+#   /etc/geoclue/conf.d/90-omamobile-gnss.conf, the user agent unit
+#   /usr/local/bin/r0s-gnss-wait-fix
+set -euo pipefail
+[[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
+cd "$(dirname "$0")"
+L=/usr/lib/omamobile-vendor
+
+install -Dm755 omamobile-vendor-chroot "$L/omamobile-vendor-chroot"
+install -Dm755 omamobile-gnss-nmea "$L/omamobile-gnss-nmea"
+install -Dm644 prebuilt/omamobile-fp-shim.so "$L/omamobile-fp-shim.so"
+install -Dm755 prebuilt/r0s-gnss-hidl-client "$L/r0s-gnss-hidl-client"
+install -Dm644 profiles/gnss-r0s.conf "$L/profiles/gnss-r0s.conf"
+install -Dm644 props.conf "$L/gnss-r0s/props.conf"
+rm -rf "$L/gnss-r0s/root"
+mkdir -p "$L/gnss-r0s"
+tar -xzf gnss-r0s-image.tar.gz -C "$L/gnss-r0s"
+install -Dm644 r0s-gnss.service r0s-gnss-force.service r0s-gnss-nmea.service r0s-gnss-nmea.socket -t /etc/systemd/system/
+install -Dm644 90-omamobile-gnss.conf /etc/geoclue/conf.d/90-omamobile-gnss.conf
+install -Dm644 omamobile-geoclue-agent.service /etc/systemd/user/omamobile-geoclue-agent.service
+install -Dm755 r0s-gnss-wait-fix /usr/local/bin/r0s-gnss-wait-fix
+mkdir -p /var/lib/omamobile-vendor/gnss-r0s
+systemctl daemon-reload
+"$L/omamobile-vendor-chroot" gnss-r0s check
+echo "installed; nothing started"

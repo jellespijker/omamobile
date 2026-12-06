@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+# Serves the HAL client's NMEA to GeoClue (Unix socket, from
+# r0s-gnss-nmea.socket) and to gpsd-style readers (pty
+# /run/omamobile-gnss/nmea-tty). Exits a minute after the last client
+# goes, which stops r0s-gnss.service with it.
+[Unit]
+Description=Galaxy S22 GNSS NMEA bridge
+BindsTo=r0s-gnss.service
+After=r0s-gnss.service
+Requires=r0s-gnss-nmea.socket
+After=r0s-gnss-nmea.socket
+
+[Service]
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 150); do [ -p /var/lib/omamobile-vendor/gnss-r0s/data/vendor/gps/nmea_out ] && exit 0; sleep 0.2; done; exit 1'
+ExecStart=/usr/lib/omamobile-vendor/omamobile-gnss-nmea --fifo /var/lib/omamobile-vendor/gnss-r0s/data/vendor/gps/nmea_out --idle-exit 60

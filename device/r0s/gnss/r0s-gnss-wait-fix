@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""r0s-gnss-wait-fix: wait for a GNSS fix on an NMEA stream, with a timeout.
+
+    r0s-gnss-wait-fix [--source SRC] [--timeout SECONDS] [--log FILE]
+
+SRC is a Unix stream socket (default /run/omamobile-gnss/nmea.sock, which
+omamobile-gnss-nmea serves), a FIFO, a tty (e.g. /dev/ttyACM0 for a USB
+dongle) or "-" for stdin (e.g. "gpspipe -r | r0s-gnss-wait-fix --source -").
+
+Prints, about once a second: sentences seen, satellites in view from
+$xxGSV (per constellation), the best C/N0, and the $xxGGA fix quality and
+number of satellites used. Exits 0 at the first GGA with fix quality >= 1,
+1 at the timeout, 2 if the source cannot be opened.
+
+Positions are never printed or logged in clear: in --log FILE (all
+sentences, for later analysis) the latitude and longitude fields of GGA,
+RMC and GLL are replaced by "MASKED", and the summary shows only "fix".
+"""
+
+import argparse
+import os
+import socket
+import stat
+import sys
+import time
+
+POS_FIELDS = {"GGA": (2, 3, 4, 5), "RMC": (3, 4, 5, 6), "GLL": (1, 2, 3, 4)}
+
+
+def checksum_ok(line):
+    if not line.startswith("$") or "*" not in line:
+        return False
+    body, _, cs = line[1:].partition("*")
+    try:
+        want = int(cs[:2], 16)
+    except ValueError:
+        return False
+    got = 0
+    for ch in body:
+        got ^= ord(ch)
+    return got == want
+
+
+def mask(line):
+    body = line[1:].split("*")[0]
+    f = body.split(",")
+    kind = f[0][2:]
+    for i in POS_FIELDS.get(kind, ()):
+        if i < len(f) and f[i]:
+            f[i] = "MASKED"
+    return "$" + ",".join(f)
+
+
+def open_source(src):
+    if src == "-":
+        return sys.stdin.buffer
+    st = os.stat(src)
+    if stat.S_ISSOCK(st.st_mode):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(src)
+        return s.makefile("rb")
+    if stat.S_ISCHR(st.st_mode):
+        os.system(f"stty -F {src} raw -echo 2>/dev/null")
+    return open(src, "rb", buffering=0)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--source", default="/run/omamobile-gnss/nmea.sock")
+    ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument("--log")
+    a = ap.parse_args()
+
+    try:
+        f = open_source(a.source)
+    except OSError as e:
+        print(f"cannot open {a.source}: {e}", file=sys.stderr)
+        return 2
+    log = open(a.log, "a") if a.log else None
+
+    start = time.monotonic()
+    last = 0.0
+    seen = 0
+    gsv = {}          # talker -> satellites in view
+    best_cn0 = 0
+    gga = "no GGA yet"
+    buf = b""
+    while True:
+        now = time.monotonic()
+        if now - start > a.timeout:
+            print(f"TIMEOUT after {a.timeout}s: {seen} sentences, "
+                  f"in view {gsv or 'none'}, best C/N0 {best_cn0} dB-Hz, {gga}")
+            return 1
+        chunk = f.read1(4096) if hasattr(f, "read1") else f.read(4096)
+        if not chunk:
+            time.sleep(0.2)
+            continue
+        buf += chunk
+        *lines, buf = buf.split(b"\n")
+        for raw in lines:
+            line = raw.decode("ascii", "replace").strip()
+            if not checksum_ok(line):
+                continue
+            seen += 1
+            if log:
+                log.write(mask(line) + "\n")
+            f_ = line[1:].split("*")[0].split(",")
+            talker, kind = f_[0][:2], f_[0][2:]
+            if kind == "GSV" and len(f_) > 3 and f_[3].isdigit():
+                gsv[talker] = int(f_[3])
+                for i in range(7, len(f_), 4):
+                    if f_[i].isdigit():
+                        best_cn0 = max(best_cn0, int(f_[i]))
+            elif kind == "GGA" and len(f_) > 7:
+                q = int(f_[6]) if f_[6].isdigit() else 0
+                used = f_[7] or "0"
+                gga = f"GGA quality {q}, {used} used"
+                if q >= 1:
+                    print(f"FIX after {int(now - start)}s: {gga}, in view {gsv}, "
+                          f"best C/N0 {best_cn0} dB-Hz (position masked)")
+                    return 0
+        if now - last >= 1:
+            last = now
+            print(f"{int(now - start):4d}s {seen} sentences, in view {gsv or 'none'}, "
+                  f"best C/N0 {best_cn0} dB-Hz, {gga}", flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

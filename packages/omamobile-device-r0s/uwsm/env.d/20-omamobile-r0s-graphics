@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+# The Exynos 2200 GPU has no driver in this kernel or in Mesa: the display is
+# the bootloader framebuffer (simpledrm) and everything renders on the CPU.
+# Aquamarine 0.16.0 needs the opt-in simpledrm patch (as on the Pixel 6a) to
+# skip its auxiliary EGL-device probe on a display-only device; the patched
+# library is in /usr/local/lib/r0s.
+export AQ_DRM_DEVICES=/dev/dri/card0
+export AQ_SIMPLEDRM_NO_AUX_RENDERER=1
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+export QT_QUICK_BACKEND=software
+unset QSG_RHI_BACKEND
+export LD_LIBRARY_PATH=/usr/local/lib/r0s${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
