@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+# Galaxy S22 (r0s): the session's brightness and DPMS tools write the panel's
+# backlight (s6e3fac-r0s: 0..255 = 2..500 nits; bl_power 4/0 = panel off/on).
+ACTION=="add", SUBSYSTEM=="backlight", KERNEL=="s6e3fac-r0s", RUN+="/usr/bin/chgrp video /sys%p/bl_power /sys%p/brightness", RUN+="/usr/bin/chmod g+w /sys%p/bl_power /sys%p/brightness"

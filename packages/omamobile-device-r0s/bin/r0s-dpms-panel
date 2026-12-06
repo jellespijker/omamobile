@@ -1,0 +1,58 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+# r0s-dpms-panel: follow Hyprland's DPMS state and switch the Galaxy S22's
+# panel off and on with it. The display is the bootloader's framebuffer
+# (simpledrm), which cannot blank the panel, so without this "screen off"
+# leaves the last frame lit at full power. The panel is switched through the
+# s6e3fac-r0s backlight driver's bl_power (4 off, 0 on). Polls Hyprland's IPC
+# socket once a second; with no compositor the panel is left alone.
+import glob
+import json
+import os
+import socket
+import time
+
+BL = "/sys/class/backlight/s6e3fac-r0s/bl_power"
+
+
+def hypr_dpms():
+    socks = sorted(glob.glob("/run/user/*/hypr/*/.socket.sock"), key=os.path.getmtime, reverse=True)
+    for path in socks:
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(2)
+            s.connect(path)
+            s.sendall(b"j/monitors")
+            data = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            s.close()
+            mons = json.loads(data)
+            if mons:
+                return all(m.get("dpmsStatus", True) for m in mons)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def panel(on):
+    try:
+        with open(BL, "w") as f:
+            f.write("0" if on else "4")
+        print(f"panel {'on' if on else 'off'}", flush=True)
+        return True
+    except OSError as e:
+        print(f"bl_power: {e}", flush=True)
+        return False
+
+
+state = None
+while True:
+    on = hypr_dpms()
+    if on is not None and on != state and os.path.exists(BL):
+        if panel(on):
+            state = on
+    time.sleep(1)

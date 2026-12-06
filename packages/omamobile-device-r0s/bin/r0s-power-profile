@@ -1,0 +1,30 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# r0s-power-profile: apply power-profiles-daemon's profile to the CPU
+# frequency limits. The daemon has no platform driver for this SoC ("fake"),
+# so nothing else does. power-saver caps each cluster at 60% of its maximum;
+# balanced and performance leave the full range to schedutil.
+# Run by r0s-power-profile.service; follows profile changes on the bus.
+apply() {
+  local prof p max frac best
+  prof=$(powerprofilesctl get 2>/dev/null || echo balanced)
+  case $prof in
+    power-saver) frac=60 ;;
+    *) frac=100 ;;
+  esac
+  for p in /sys/devices/system/cpu/cpufreq/policy*; do
+    [[ -r $p/cpuinfo_max_freq ]] || continue
+    max=$(cat "$p/cpuinfo_max_freq")
+    # the highest available frequency at or below frac% of the maximum
+    best=$(tr ' ' '\n' < "$p/scaling_available_frequencies" |
+      awk -v lim=$((max * frac / 100)) '$1 && $1 <= lim' | sort -n | tail -1)
+    echo "${best:-$max}" > "$p/scaling_max_freq"
+    echo schedutil > "$p/scaling_governor" 2>/dev/null || true
+  done
+  echo "profile $prof applied"
+}
+apply
+gdbus monitor --system --dest net.hadess.PowerProfiles --object-path /net/hadess/PowerProfiles 2>/dev/null |
+  while read -r line; do
+    case $line in *ActiveProfile*) apply ;; esac
+  done

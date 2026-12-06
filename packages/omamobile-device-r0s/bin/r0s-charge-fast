@@ -1,0 +1,26 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# r0s-charge-fast: raise the Galaxy S22's MAX77705 charger input current limit
+# (CNFG_09, register 0xc0) to 0xc7, the value the bootloader itself sets on a
+# laptop's USB-C port. A software restart leaves it at 0x93, so the phone
+# charges slowly or not at all with the screen on. The kernel has no charger
+# driver (only the fuel gauge), so this writes the register over I2C.
+#
+#   sudo r0s-charge-fast
+#
+# Use it only on a source that can supply the current: the charger's input
+# regulation backs off when the source sags, but a weak port gets hot. The
+# limit lasts until the next restart. Refuses when the charger's settings are
+# locked (CNFG_06 bits 3:2 not 11).
+set -euo pipefail
+[[ $EUID -eq 0 ]] || { echo "r0s-charge-fast: run as root" >&2; exit 1; }
+modprobe i2c-dev
+# The MAX77705's fuel gauge answers at 0x36; its charger is 0x69 on the same
+# bus. The bus number changes with the kernel's probe order.
+dev=$(readlink -f /sys/bus/i2c/devices/*-0036 2>/dev/null | head -1)
+[[ -n $dev ]] || { echo "r0s-charge-fast: no MAX77705 fuel gauge (0x36) on any I2C bus" >&2; exit 1; }
+bus=$(basename "$(dirname "$dev")"); bus=${bus#i2c-}
+prot=$(i2cget -f -y "$bus" 0x69 0xbd)
+(( (prot & 0x0c) == 0x0c )) || { echo "r0s-charge-fast: charger settings locked (CNFG_06 $prot)" >&2; exit 1; }
+i2cset -f -y "$bus" 0x69 0xc0 0xc7
+echo "CNFG_09 now $(i2cget -f -y "$bus" 0x69 0xc0) on bus $bus"

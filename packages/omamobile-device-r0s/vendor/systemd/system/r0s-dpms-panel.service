@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Galaxy S22: switch the panel off and on with Hyprland's DPMS state
+After=multi-user.target
+
+[Service]
+ExecStart=/usr/bin/r0s-dpms-panel
+Restart=always
+RestartSec=3
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

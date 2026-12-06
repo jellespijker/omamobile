@@ -1,0 +1,24 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Offline checks: one checksum per source, the patches' checksums are current,
+# each patch is a unified diff of the files it names, and the package keeps
+# to its own directory.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+fail() { echo "not ok - $*" >&2; exit 1; }
+# shellcheck disable=SC1091
+( source ./PKGBUILD
+  [[ ${#source[@]} == "${#sha256sums[@]}" ]] || exit 1
+  for i in 1 2; do
+    [[ ${sha256sums[i]} == "$(sha256sum "${source[i]}" | cut -d' ' -f1)" ]] || exit 2
+  done
+  [[ ${sha256sums[0]} =~ ^[0-9a-f]{64}$ && ${source[0]} == *"v$pkgver.tar.gz" ]] || exit 3
+) || fail "PKGBUILD pins (exit $?)"
+echo "ok - the tarball and both patches are pinned"
+grep -q '^+++ b/src/backend/drm/DRM.cpp' 0001-*.patch || fail "0001 patches DRM.cpp"
+grep -q '^+++ b/src/backend/Backend.cpp' 0002-*.patch && grep -q '^+++ b/src/backend/Session.cpp' 0002-*.patch ||
+  fail "0002 patches Backend.cpp and Session.cpp"
+echo "ok - the patches touch the files they describe"
+grep -q 'usr/lib/omamobile-r0s' PKGBUILD && ! grep -qE 'install .*"\$pkgdir/usr/(include|lib/pkgconfig)' PKGBUILD ||
+  fail "only the library, under /usr/lib/omamobile-r0s"
+echo "ok - the library only, beside Omarchy's"

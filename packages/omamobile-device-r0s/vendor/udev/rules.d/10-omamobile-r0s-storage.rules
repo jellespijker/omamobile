@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+# Galaxy S22 (r0s): the initramfs leaves only userdata writable; keep desktop
+# tools (udisks, file managers) away from every other partition of the phone.
+SUBSYSTEM=="block", KERNEL=="sd*", ENV{ID_PART_ENTRY_NAME}!="userdata", ENV{UDISKS_IGNORE}="1"

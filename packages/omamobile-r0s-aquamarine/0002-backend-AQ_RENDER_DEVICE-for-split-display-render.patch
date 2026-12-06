@@ -1,0 +1,117 @@
+From ce39ced35048b109e91845f5e15ffff469b56ad3 Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Fri, 4 Dec 2026 17:46:25 +0100
+Subject: [PATCH 2/2] backend: AQ_RENDER_DEVICE for split display/render
+ devices
+
+On the Galaxy S22 (r0s) the only KMS device is simpledrm (card0: the
+bootloader framebuffer, dumb buffers, no renderer) and the GPU is a
+render-only amdgpu (card1 + renderD128, no display engine, so it is not
+a KMS device and aquamarine never opens it as a DRM backend).
+
+AQ_RENDER_DEVICE=/dev/dri/renderD128 (opt-in; unset keeps today's
+behaviour):
+
+- The primary GBM allocator is created on that device instead of on a
+  reopened KMS node. Output swapchains are then amdgpu BOs (LINEAR,
+  the only modifier simpledrm's plane offers), and CDRMFB imports them
+  into simpledrm through PRIME. simpledrm's prime import
+  (drm_gem_shmem_prime_import_no_map) accepts them, waits for their
+  implicit fences in prepare_fb and copies only the FB_DAMAGE_CLIPS
+  rects into the real framebuffer. If no GBM device can be created on
+  the render device, fall back to the KMS device.
+- The session device's render node is that device, so
+  drmRenderNodeFD() hands it to the compositor: Hyprland builds its EGL
+  display, linux-dmabuf main device and syncobj support on it.
+
+AQ_RENDER_DEVICE=none keeps the KMS fd as the renderer even when a
+render node exists (the sole-renderD fallback would otherwise hand the
+amdgpu node to an llvmpipe session once amdgpu is loaded).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/backend/Backend.cpp | 34 ++++++++++++++++++++++++++++++++++
+ src/backend/Session.cpp | 19 +++++++++++++++++++
+ 2 files changed, 53 insertions(+)
+
+diff --git a/src/backend/Backend.cpp b/src/backend/Backend.cpp
+index dbd7147..f75d78b 100644
+--- a/src/backend/Backend.cpp
++++ b/src/backend/Backend.cpp
+@@ -159,9 +159,43 @@ bool Aquamarine::CBackend::start() {
+         return failed;
+     });
+ 
++    // AQ_RENDER_DEVICE=/dev/dri/renderD128: the render device to allocate on ("none" or unset: the KMS device).
++    auto openRenderDeviceOverride = [this]() -> int {
++        const char* path = getenv("AQ_RENDER_DEVICE");
++        if (!path || !*path || strcmp(path, "none") == 0)
++            return -1;
++
++        int fd = open(path, O_RDWR | O_CLOEXEC);
++        if (fd < 0) {
++            log(AQ_LOG_ERROR, std::format("AQ_RENDER_DEVICE: failed to open {}: {}", path, strerror(errno)));
++            return -1;
++        }
++
++        if (drmGetNodeTypeFromFd(fd) != DRM_NODE_RENDER)
++            log(AQ_LOG_WARNING, std::format("AQ_RENDER_DEVICE: {} is not a render node, using it anyway", path));
++
++        log(AQ_LOG_DEBUG, std::format("AQ_RENDER_DEVICE: allocating scanout buffers on {}", path));
++        return fd;
++    };
++
+     // TODO: obviously change this when (if) we add different allocators.
+     for (auto const& b : implementations) {
+         if (b->drmFD() >= 0) {
++            // Split display/render (AQ_RENDER_DEVICE): allocate the scanout swapchains on the render
++            // device instead of the KMS device. The DRM backend imports them through PRIME
++            // (CDRMFB, drmPrimeFDToHandle), so the compositor renders on the GPU while a display-only
++            // KMS driver (simpledrm, which copies the damaged rects into its framebuffer) shows them.
++            if (b->type() == AQ_BACKEND_DRM) {
++                if (int renderFD = openRenderDeviceOverride(); renderFD >= 0) {
++                    primaryAllocator = CGBMAllocator::create(renderFD, self);
++                    if (primaryAllocator)
++                        break;
++
++                    log(AQ_LOG_ERROR, "AQ_RENDER_DEVICE: no GBM allocator on the render device, falling back to the KMS device");
++                    close(renderFD);
++                }
++            }
++
+             auto fd = reopenDRMNode(b->drmFD());
+             if (fd < 0) {
+                 // this is critical, we cannot create an allocator properly
+diff --git a/src/backend/Session.cpp b/src/backend/Session.cpp
+index 27abc30..176599e 100644
+--- a/src/backend/Session.cpp
++++ b/src/backend/Session.cpp
+@@ -174,6 +174,25 @@ bool Aquamarine::CSessionDevice::supportsKMS() {
+ }
+ 
+ void Aquamarine::CSessionDevice::resolveMatchingRenderNode(udev_device* cardDevice) {
++    // AQ_RENDER_DEVICE names the render device explicitly, for split display/render
++    // platforms where the KMS device (e.g. simpledrm) and the GPU are separate drivers
++    // with no common parent, so neither the udev match nor the sole-renderD guess is
++    // reliable. "none" keeps the KMS fd as the renderer (no render node at all).
++    if (const char* forced = getenv("AQ_RENDER_DEVICE"); forced && *forced) {
++        if (strcmp(forced, "none") == 0) {
++            session->backend->log(AQ_LOG_DEBUG, std::format("drm: AQ_RENDER_DEVICE=none, no render node for {}", path));
++            return;
++        }
++
++        renderNodeFd = open(forced, O_RDWR | O_CLOEXEC);
++        if (renderNodeFd >= 0) {
++            session->backend->log(AQ_LOG_DEBUG, std::format("drm: AQ_RENDER_DEVICE: using {} as the render node for {}", forced, path));
++            return;
++        }
++
++        session->backend->log(AQ_LOG_ERROR, std::format("drm: AQ_RENDER_DEVICE: failed to open {}: {}, falling back to udev matching", forced, strerror(errno)));
++    }
++
+     if (!cardDevice)
+         return;
+ 
+-- 
+2.56.1
+

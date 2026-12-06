@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Galaxy S22: power profiles to CPU frequency limits
+After=power-profiles-daemon.service
+Wants=power-profiles-daemon.service
+
+[Service]
+ExecStart=/usr/bin/r0s-power-profile
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

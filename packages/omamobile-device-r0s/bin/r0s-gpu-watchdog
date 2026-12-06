@@ -1,0 +1,17 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# r0s-gpu-watchdog: if the GPU hangs (amdgpu declares itself wedged; the
+# Xclipse has no GPU reset), drop back to software compositing for the rest
+# of this boot and restart the session.
+journalctl -kf -n0 -o cat | while read -r line; do
+  case $line in
+    *"device wedged"* | *"is hung and this chip has no GPU reset"*)
+      if [[ -e /run/r0s-gpu-trial ]]; then
+        echo "GPU hang: switching the session to software rendering"
+        rm -f /run/r0s-gpu-trial
+        sleep 2
+        systemctl restart display-manager.service
+      fi
+      ;;
+  esac
+done

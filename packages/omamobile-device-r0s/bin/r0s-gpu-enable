@@ -1,0 +1,29 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# r0s-gpu-enable: load amdgpu for the Xclipse 920 before the display manager,
+# and switch the session to GPU compositing only if the GPU came up cleanly
+# and the Xclipse Mesa build is installed in /opt/mesa-xclipse
+# (device/r0s/gpu/patches/README.md). The flag /run/r0s-gpu-trial tells the session's
+# environment (/usr/share/uwsm/env.d/20-omamobile-r0s-graphics) to use it;
+# without the flag the session renders on the CPU. The flag is in /run, so a
+# reboot always starts from this check.
+#   Opt out:                  touch /etc/omamobile/gpu-off
+#   Real G3D power-off (opt-in, an unexplained reset was seen once with it):
+#                             touch /etc/omamobile/gpu-allow-off
+[[ -e /etc/omamobile/gpu-off ]] && { echo "GPU compositing off (/etc/omamobile/gpu-off)"; exit 0; }
+[[ -d /opt/mesa-xclipse ]] || { echo "no /opt/mesa-xclipse: software rendering"; exit 0; }
+[[ -e /usr/lib/firmware/amdgpu/xclipse920_unified.bin ]] ||
+  { echo "no GPU firmware (amdgpu/xclipse920_unified.bin, tools/r0s-install firmware): software rendering"; exit 0; }
+modprobe amdgpu || exit 0
+for _ in $(seq 1 40); do [[ -c /dev/dri/renderD128 ]] && break; sleep 0.5; done
+if [[ -c /dev/dri/renderD128 ]] && journalctl -k -b -o cat | grep -q "Initialized amdgpu" &&
+  ! journalctl -k -b -o cat | grep -qE "device wedged|Fatal error during GPU init"; then
+  touch /run/r0s-gpu-trial
+  if [[ -e /etc/omamobile/gpu-allow-off ]]; then
+    echo 1 > /sys/module/exynos_pm_domains/parameters/g3d_off_allowed 2>/dev/null || true
+  fi
+  echo "GPU up: compositing on the GPU"
+else
+  echo "GPU not usable: software rendering"
+fi
+exit 0

@@ -1,0 +1,24 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# r0s-audio-defaults: the Galaxy S22 sound card's mixer settings for a first
+# start (device/r0s/audio/HW.md): both CS35L41 amplifiers take the ASP input
+# (the ABOX's UAIF1) at the analogue gain and digital volume that were
+# checked by ear, and the three DMIC capture switches are on. Then
+# alsactl stores them, and alsa-restore keeps them from then on, so later
+# changes by the owner are never overwritten: r0s-audio-defaults.service
+# runs only while /var/lib/alsa/asound.state does not exist.
+#   r0s-audio-defaults [--force]
+set -u
+card=S22
+for _ in $(seq 1 30); do amixer -c "$card" info >/dev/null 2>&1 && break; sleep 1; done
+amixer -c "$card" info >/dev/null 2>&1 || { echo "no sound card $card"; exit 0; }
+set_ctl() { amixer -q -c "$card" cset "name=$1" "$2" 2>/dev/null || echo "not set: $1"; }
+for side in Left Right; do
+  set_ctl "$side PCM Source" ASP
+  set_ctl "$side DSP RX1 Source" ASPRX1
+  set_ctl "$side Analog PCM Volume" 5
+  set_ctl "$side Digital PCM Volume" 737
+done
+for n in 1 2 3; do set_ctl "DMIC$n Capture Switch" on; done
+mkdir -p /var/lib/alsa
+alsactl store "$card" && echo "mixer defaults stored"

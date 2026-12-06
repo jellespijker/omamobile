@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: MIT
+pkgname=omamobile-device-r0s
+pkgver=$(cat "${startdir:-.}/version")
+pkgrel=1
+pkgdesc="Omamobile support for the Samsung Galaxy S22 (r0s, SM-S901B): drivers at boot, panel, power, sound and graphics settings"
+arch=(aarch64)
+url="https://github.com/derekross/omamobile"
+license=(MIT)
+# i2c-tools: r0s-charge-fast; libgpiod: the bring-up tests in device/r0s/tests;
+# python: r0s-dpms-panel; alsa-utils: r0s-audio-defaults; glib2 (gdbus) and
+# power-profiles-daemon: r0s-power-profile
+depends=(bash systemd kmod python i2c-tools libgpiod alsa-utils glib2 power-profiles-daemon
+         omamobile-r0s-aquamarine omamobile-keyring)
+optdepends=('omamobile-r0s-modem: the modem processor in airplane mode, for GNSS'
+            'omamobile-r0s-camera: the four cameras through libcamera'
+            'iio-sensor-proxy: screen rotation and the light sensor'
+            'tuxosk: a swipe keyboard, chosen in Setup > Keyboard')
+provides=(omamobile-device)
+conflicts=(omamobile-device)
+backup=(etc/pacman.d/omamobile-mirrorlist)
+install=omamobile-device-r0s.install
+makedepends=(gcc)
+
+build() {
+  "$startdir/build" "$srcdir/build"
+}
+
+check() {
+  "$startdir/test/all"
+}
+
+package() {
+  "$startdir/install" "$pkgdir" "$srcdir/build"
+}

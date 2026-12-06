@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MIT
+# The Galaxy S22's session graphics, sourced by uwsm (POSIX shell).
+#
+# The display is the bootloader's framebuffer through simpledrm (card0): the
+# Exynos 2200's display controller has no driver. Hyprland draws through
+# Aquamarine with the S22's patches (omamobile-r0s-aquamarine, in
+# /usr/lib/omamobile-r0s), which run a primary simpledrm device without an
+# auxiliary renderer and collect its page flips.
+#
+# Rendering: on the CPU (llvmpipe) unless r0s-gpu-enable found the Xclipse
+# GPU up and the Xclipse Mesa build installed (/opt/mesa-xclipse), and left
+# /run/r0s-gpu-trial; then on the GPU, with the frames shown on simpledrm
+# through PRIME (AQ_RENDER_DEVICE). The flag lives in /run, so every boot
+# starts from r0s-gpu-enable's check, and r0s-gpu-watchdog removes it and
+# restarts the session if the GPU hangs.
+export AQ_DRM_DEVICES=/dev/dri/card0
+export AQ_SIMPLEDRM_NO_AUX_RENDERER=1
+# Qt Quick draws in software either way (as on the phone since bring-up)
+export QT_QUICK_BACKEND=software
+unset QSG_RHI_BACKEND
+r0s_lib=/usr/lib/omamobile-r0s
+if [ -e /run/r0s-gpu-trial ] && [ -c /dev/dri/renderD128 ] && [ -d /opt/mesa-xclipse/lib ]; then
+    export AQ_RENDER_DEVICE=/dev/dri/renderD128
+    unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER
+    export __EGL_VENDOR_LIBRARY_FILENAMES=/opt/mesa-xclipse/share/glvnd/egl_vendor.d/50_mesa.json
+    export GBM_BACKENDS_PATH=/opt/mesa-xclipse/lib/gbm
+    export VK_DRIVER_FILES=/opt/mesa-xclipse/share/vulkan/icd.d/radeon_icd.aarch64.json
+    export LD_LIBRARY_PATH=$r0s_lib:/opt/mesa-xclipse/lib
+else
+    # Never hand the amdgpu render node to a CPU-rendered compositor
+    export AQ_RENDER_DEVICE=none
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export GALLIUM_DRIVER=llvmpipe
+    export LD_LIBRARY_PATH=$r0s_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+fi
+unset r0s_lib

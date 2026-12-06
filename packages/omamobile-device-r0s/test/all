@@ -1,0 +1,53 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+ok() { echo "ok - $1"; }
+fail() { echo "not ok - $1" >&2; exit 1; }
+./build "$tmp/build"
+./install "$tmp/root" "$tmp/build"
+r=$tmp/root
+for f in usr/bin/reboot-to usr/bin/omamobile-setup-system usr/bin/r0s-charge-fast usr/bin/r0s-power-profile \
+  usr/bin/r0s-dpms-panel usr/bin/r0s-gpu-enable usr/bin/r0s-gpu-watchdog usr/bin/r0s-audio-defaults; do
+  [[ -x $r/$f ]] || fail "$f is installed and executable"
+done
+ok "tools installed"
+for f in usr/lib/systemd/network/20-usb-gadget.network usr/lib/modules-load.d/omamobile-r0s.conf \
+  usr/lib/modprobe.d/omamobile-r0s.conf usr/lib/udev/rules.d/80-omamobile-r0s-backlight.rules \
+  usr/lib/udev/rules.d/10-omamobile-r0s-storage.rules usr/lib/systemd/logind.conf.d/20-omamobile-r0s-lid.conf \
+  usr/share/pipewire/pipewire.conf.d/50-omamobile-r0s-mic.conf \
+  usr/share/wireplumber/wireplumber.conf.d/50-omamobile-r0s-speaker.conf \
+  usr/share/uwsm/env.d/20-omamobile-r0s-graphics etc/pacman.d/omamobile-mirrorlist; do
+  [[ -f $r/$f ]] || fail "$f is installed"
+done
+ok "configuration installed"
+[[ -L $r/etc/systemd/system/systemd-firstboot.service ]] || fail "systemd-firstboot is masked"
+for u in r0s-power-profile r0s-dpms-panel r0s-gpu-enable r0s-gpu-watchdog r0s-audio-defaults; do
+  w=$r/usr/lib/systemd/system/multi-user.target.wants/$u.service
+  [[ -L $w && -f $(dirname "$w")/$(readlink "$w") ]] || fail "$u is enabled by a wants link to an installed unit"
+done
+ok "services enabled by vendor wants links"
+grep -q 'KeepConfiguration=yes' "$r/usr/lib/systemd/network/20-usb-gadget.network" || fail "USB network keeps its configuration"
+for f in bin/*; do
+  case $(head -1 "$f") in
+    *python3) python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$f" || fail "$f parses" ;;
+    *) bash -n "$f" || fail "$f parses" ;;
+  esac
+done
+sh -n uwsm/env.d/20-omamobile-r0s-graphics || fail "the session environment parses"
+ok "scripts parse"
+# The session environment: CPU rendering by default, the GPU only with the flag
+# and the Xclipse Mesa, and the patched Aquamarine first on the library path
+env_out=$(env -i sh -c '. ./uwsm/env.d/20-omamobile-r0s-graphics; echo "$AQ_RENDER_DEVICE|$LIBGL_ALWAYS_SOFTWARE|$LD_LIBRARY_PATH"')
+[[ $env_out == "none|1|/usr/lib/omamobile-r0s" ]] || fail "without the GPU flag the session renders on the CPU ($env_out)"
+ok "the session renders on the CPU unless the GPU came up"
+grep -q '^blacklist hci_uart' vendor/modprobe.d/omamobile-r0s.conf || fail "Bluetooth stays parked"
+grep -q '^options snd_soc_cs35l41 boost_en=0' vendor/modprobe.d/omamobile-r0s.conf || fail "the amplifiers run without boost, as stock"
+ok "module options"
+if [[ -f ../../device/r0s/device.conf ]]; then
+  cmp -s device.conf ../../device/r0s/device.conf || fail "device.conf drifted from the descriptor"
+fi
+grep -q '^PACKAGE=omamobile-device-r0s$' "$r/usr/share/omamobile/device.conf" || fail "descriptor names the package"
+echo "ok - omamobile-device-r0s"

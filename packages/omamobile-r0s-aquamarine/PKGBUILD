@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: 0BSD
+#
+# Aquamarine 0.16.0 (Hyprland's display backend) with two patches for the
+# Samsung Galaxy S22 (r0s), installed beside Omarchy's aquamarine, not over
+# it: only libaquamarine.so goes into /usr/lib/omamobile-r0s, and the device
+# package's session environment (omamobile-device-r0s,
+# /usr/share/uwsm/env.d/20-omamobile-r0s-graphics) puts that directory first
+# on Hyprland's LD_LIBRARY_PATH. Nothing else on the system loads it.
+#  - 0001: the phone's only display is simpledrm (the bootloader's
+#    framebuffer). AQ_SIMPLEDRM_NO_AUX_RENDERER=1 lets a primary simpledrm
+#    device run without the auxiliary EGL renderer probe (the same opt-in as
+#    device/bluejay/patches/aquamarine-simpledrm-no-aux-renderer.patch), and
+#    collects simpledrm's page-flip event, which it queues inside the commit,
+#    before refusing the next commit as "page-flip awaiting". Without it the
+#    session showed one frame and then nothing (device/r0s/NOTES.md).
+#  - 0002: AQ_RENDER_DEVICE=/dev/dri/renderD128 renders on the Xclipse GPU
+#    (amdgpu, render node only) and shows the frames on simpledrm through
+#    PRIME (device/r0s/gpu/patches/README.md); AQ_RENDER_DEVICE=none keeps the
+#    software path. Unset, nothing changes.
+# The soname is Omarchy's (libaquamarine.so.15 for 0.16.x): Hyprland only
+# picks this copy up while its own aquamarine has the same soname. After an
+# Omarchy update to another aquamarine soname the phone falls back to the
+# unpatched library, and the display stalls after the first frame: build
+# this package again for that version.
+
+pkgname=omamobile-r0s-aquamarine
+_pkgname=aquamarine
+pkgver=0.16.0
+pkgrel=1
+pkgdesc='Aquamarine with the Galaxy S22 (r0s) simpledrm and split render-device patches, beside the system one'
+arch=(aarch64)
+url='https://github.com/hyprwm/aquamarine'
+license=(BSD-3-Clause)
+depends=(aquamarine hyprutils libdisplay-info libdrm libglvnd libinput mesa pixman seatd systemd-libs wayland)
+makedepends=(clang cmake hwdata hyprwayland-scanner wayland-protocols)
+source=("$_pkgname-$pkgver.tar.gz::https://github.com/hyprwm/aquamarine/archive/refs/tags/v$pkgver.tar.gz"
+        0001-drm-simpledrm-opt-in-and-page-flip-collect.patch
+        0002-backend-AQ_RENDER_DEVICE-for-split-display-render.patch)
+sha256sums=('42339c3096c9de6582c0d71bc86b7e63334a3faf6a2b917d385ad093caf66c3c'
+            '2422c322075660ceec7a70ecb7041e5874c4251047a18830f2683aaeb5e652cd'
+            '058309b10c9575d3f16285b70851644ef645165c33c4654b31b64252b691532c')
+
+prepare() {
+  cd "$_pkgname-$pkgver"
+  patch -Np1 -i ../0001-drm-simpledrm-opt-in-and-page-flip-collect.patch
+  patch -Np1 -i ../0002-backend-AQ_RENDER_DEVICE-for-split-display-render.patch
+}
+
+build() {
+  # clang: GCC's cc1plus crashes at random under qemu-user (the laptop's
+  # aarch64 container, tools/build-packages), on a different file each run;
+  # clang builds it there, and on the phone alike
+  export CC=clang CXX=clang++
+  cmake -S "$_pkgname-$pkgver" -B build \
+    -DCMAKE_BUILD_TYPE=None \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_SKIP_RPATH=ON
+  cmake --build build
+}
+
+package() {
+  DESTDIR="$srcdir/stage" cmake --install build
+  install -d "$pkgdir/usr/lib/omamobile-r0s"
+  # The shared library and its soname links only: headers, pkg-config and
+  # CMake files stay Omarchy's
+  cp -a "$srcdir"/stage/usr/lib/libaquamarine.so.* "$pkgdir/usr/lib/omamobile-r0s/"
+  install -Dm644 "$_pkgname-$pkgver/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

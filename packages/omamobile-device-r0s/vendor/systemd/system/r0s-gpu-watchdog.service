@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Galaxy S22: software compositing if the GPU hangs
+After=r0s-gpu-enable.service
+ConditionPathExists=/opt/mesa-xclipse
+
+[Service]
+ExecStart=/usr/bin/r0s-gpu-watchdog
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

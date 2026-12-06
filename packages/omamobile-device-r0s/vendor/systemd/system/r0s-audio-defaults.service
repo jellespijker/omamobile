@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+# The sound card's first-start mixer settings, once: after that alsa-restore
+# keeps whatever the owner set.
+[Unit]
+Description=Galaxy S22: first-start mixer settings
+ConditionPathExists=!/var/lib/alsa/asound.state
+After=sound.target alsa-restore.service
+Wants=sound.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/r0s-audio-defaults
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target
