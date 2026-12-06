@@ -166,9 +166,9 @@ local function device_is(b, inclusive)
   local d = b.opts.device
   if d == nil or d.inclusive ~= inclusive or d.list[1] ~= osk then return false end
   -- squeekboard's own keys are squeekboard's alone; what is kept from the
-  -- on-screen keyboard is kept from Tactus too
+  -- on-screen keyboard is kept from Tactus and TuxOSK too
   if inclusive then return #d.list == 1 end
-  return #d.list == 2 and d.list[2] == "hl-virtual-keyboard-tactus"
+  return #d.list == 3 and d.list[2] == "hl-virtual-keyboard-tactus" and d.list[3] == "hl-virtual-keyboard-tuxosk"
 end
 local function one(keys, release, command)
   local f = find(keys, release)

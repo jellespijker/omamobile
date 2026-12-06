@@ -521,12 +521,23 @@ if omarchy-done ensure omamobile-menu-mobilenetwork; then
   fi
 fi
 # Setup > Keyboard in Omarchy's menu: which on-screen keyboard, the standard
-# one (squeekboard) or Tactus, with a tick on the one in use. Shown only where
-# there is a choice, that is, where Tactus is installed. Added once.
+# one (squeekboard), Tactus or TuxOSK, with a tick on the one in use. Shown
+# only where there is a choice, that is, where Tactus or TuxOSK is installed.
+# Added once.
 if omarchy-done ensure omamobile-menu-keyboard; then
   extension=~/.config/omarchy/extensions/omarchy-menu.jsonc
   if [[ -f $extension ]] && ! grep -q '"setup.keyboard"' "$extension"; then
-    sed -i '0,/^{/s//{\n  "setup.keyboard": {"icon":"\xf3\xb0\x8c\x8c","label":"Keyboard","title":"On-screen keyboard","description":"Which keyboard to type on","when":"command -v tactus"},\n  "setup.keyboard.squeekboard": {"icon":"\xf3\xb0\x8c\x8c","label":"Standard","description":"Types what you tap, in every language","checked":"[[ $(omamobile-osk which) == squeekboard ]]","action":"omamobile-osk use squeekboard"},\n  "setup.keyboard.tactus": {"icon":"\xf3\xb0\x8c\x8c","label":"Tactus","description":"Corrects words as you type (English)","checked":"[[ $(omamobile-osk which) == tactus ]]","action":"omamobile-osk use tactus"},/' "$extension"
+    sed -i '0,/^{/s//{\n  "setup.keyboard": {"icon":"\xf3\xb0\x8c\x8c","label":"Keyboard","title":"On-screen keyboard","description":"Which keyboard to type on","when":"command -v tactus || command -v tuxosk"},\n  "setup.keyboard.squeekboard": {"icon":"\xf3\xb0\x8c\x8c","label":"Standard","description":"Types what you tap, in every language","checked":"[[ $(omamobile-osk which) == squeekboard ]]","action":"omamobile-osk use squeekboard"},\n  "setup.keyboard.tactus": {"icon":"\xf3\xb0\x8c\x8c","label":"Tactus","description":"Corrects words as you type (English)","checked":"[[ $(omamobile-osk which) == tactus ]]","action":"omamobile-osk use tactus"},\n  "setup.keyboard.tuxosk": {"icon":"\xf3\xb0\x8c\x8c","label":"Swipe (TuxOSK)","description":"Swipe typing, suggestions and autocorrect (English)","checked":"[[ $(omamobile-osk which) == tuxosk ]]","action":"omamobile-osk use tuxosk"},/' "$extension"
+  fi
+fi
+# TuxOSK's row for a menu that Setup > Keyboard was added to before 0.2.168:
+# after the Tactus row, and the menu shown where either is installed. A row
+# of the owner's own (a hand-made "setup.keyboard.tuxosk") is left as it is.
+if omarchy-done ensure omamobile-menu-keyboard-tuxosk; then
+  extension=~/.config/omarchy/extensions/omarchy-menu.jsonc
+  if [[ -f $extension ]] && grep -q '"setup.keyboard.tactus"' "$extension" && ! grep -q '"setup.keyboard.tuxosk"' "$extension"; then
+    sed -i -e 's/"when":"command -v tactus"}/"when":"command -v tactus || command -v tuxosk"}/' \
+      -e '/"setup.keyboard.tactus"/a\  "setup.keyboard.tuxosk": {"icon":"\xf3\xb0\x8c\x8c","label":"Swipe (TuxOSK)","description":"Swipe typing, suggestions and autocorrect (English)","checked":"[[ $(omamobile-osk which) == tuxosk ]]","action":"omamobile-osk use tuxosk"},' "$extension"
   fi
 fi
 # Setup > Voice in Omarchy's menu opens the voice settings (omamobile.voice),

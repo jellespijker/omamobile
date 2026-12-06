@@ -1,0 +1,22 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Offline checks for the tuxosk package: the PKGBUILD pins the reviewed
+# commit and each patch's checksum, and each patch touches what it says.
+# (That they apply and build was checked by building the package; this test
+# has no network and no tarball.)
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+fail() { echo "not ok - $*" >&2; exit 1; }
+# shellcheck disable=SC1091
+( source ./PKGBUILD
+  [[ $pkgname == tuxosk && ${#source[@]} == "${#sha256sums[@]}" ]] || exit 1
+  [[ ${source[0]} == *"/archive/$_commit.tar.gz" && ${sha256sums[0]} =~ ^[0-9a-f]{64}$ ]] || exit 2
+  for i in 1 2 3; do [[ ${sha256sums[i]} == "$(sha256sum "${source[i]}" | cut -d' ' -f1)" ]] || exit 3; done
+) || fail "PKGBUILD pins (exit $?)"
+echo "ok - the reviewed commit and the three patches are pinned"
+grep -q '^+++ b/src/settings.h' 0001-*.patch && grep -q 'height_scale' 0001-*.patch || fail "0001: height_scale"
+grep -q '^+++ b/src/main.cpp' 0002-*.patch && grep -q 'seatCapabilities' 0002-*.patch || fail "0002: the seat listener"
+grep -q 'max_height_fraction' 0003-*.patch && grep -q '^+++ b/protocols/xdg-output-unstable-v1.xml' 0003-*.patch || fail "0003: the landscape cap"
+echo "ok - each patch touches what it describes"
+grep -q 'osk-select' PKGBUILD || fail "phosh's osk-select is left out"
+echo "ok - phosh's switcher left out"

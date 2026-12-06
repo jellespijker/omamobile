@@ -554,8 +554,8 @@ bash -n hooks/theme-set-keyboard || fail "the theme-set hook parses"
 # key codes reach 124 (XF86PowerOff in Hyprland's keymap) and share the held
 # state with the real buttons.
 [[ $(grep -c 'device = hw_keys' hypr/phone.lua) == 5 ]] || fail "the five hardware-key binds are limited to real keyboards"
-grep -c 'local osk_devices = { "hl-virtual-keyboard-squeekboard", "hl-virtual-keyboard-tactus" }' hypr/phone.lua >/dev/null &&
-  grep -c 'local hw_keys = { inclusive = false, list = osk_devices }' hypr/phone.lua >/dev/null || fail "squeekboard and Tactus are excluded from the hardware-key binds"
+grep -c 'local osk_devices = { "hl-virtual-keyboard-squeekboard", "hl-virtual-keyboard-tactus", "hl-virtual-keyboard-tuxosk" }' hypr/phone.lua >/dev/null &&
+  grep -c 'local hw_keys = { inclusive = false, list = osk_devices }' hypr/phone.lua >/dev/null || fail "squeekboard, Tactus and TuxOSK are excluded from the hardware-key binds"
 grep -cx 'exec omamobile-keyboard-theme --restart' hooks/theme-set-keyboard >/dev/null || fail "the theme-set hook rewrites and restarts"
 rc=0; out=$(python3 -B test/keyboard-layouts.py 2>&1) || rc=$?
 if [[ $rc == 77 ]]; then
@@ -722,6 +722,7 @@ printf '0000\n%s\n%s\n' "$over" "$over" | timeout 10 bash "$fake/set-pin" --chan
 [[ ! -e $fake/got ]] || fail "a too-long PIN never reaches passwd"
 rm -rf "$fake"
 grep -c 'namespace = "^osk\$" }, above_lock = 2' hypr/phone.lua >/dev/null || fail "the on-screen keyboard works above the lock"
+grep -c 'namespace = "^tuxosk\$" }, above_lock = 2' hypr/phone.lua >/dev/null || fail "TuxOSK works above the lock"
 pass "PIN or password"
 
 # Home screens: enabled for new and existing users, and the widget files the

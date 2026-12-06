@@ -102,3 +102,25 @@ s0=$SECONDS; kill -TERM "$p"; rc=0; wait "$p" || rc=$?
 [[ $(cat "$t/out") == "tactus runs" ]] && ((SECONDS - s0 < 3)) || fail "a signal to omamobile-osk stops Tactus, and nothing follows: $(cat "$t/out") (status $rc)"
 fake tactus 'echo "tactus runs"'
 pass "a Tactus that fails at its start is followed by squeekboard; one that quits, runs on or is stopped is not"
+
+# TuxOSK, the third keyboard: listed, chosen, run, followed by squeekboard when it fails at its
+# start, and stopped by a change like the others
+fake tuxosk 'echo "tuxosk runs"'
+[[ $(osk list | tr '\n' ' ') == "squeekboard tactus tuxosk " ]] || fail "TuxOSK is listed once installed: $(osk list)"
+touch "$t/running-tactus"; : >"$t/calls"
+EXTRA=(HYPRLAND_INSTANCE_SIGNATURE=x)
+osk use tuxosk
+[[ $(osk which) == tuxosk && $(osk) == "tuxosk runs" ]] || fail "TuxOSK chosen and run"
+grep -c 'pkill.*tactus' "$t/calls" >/dev/null || fail "the keyboard that ran is stopped: $(calls)"
+touch "$t/running-tuxosk"; : >"$t/calls"
+osk use squeekboard
+grep -c 'pkill.*tuxosk' "$t/calls" >/dev/null || fail "a change away from TuxOSK stops it: $(calls)"
+printf 'tuxosk\n' >"$H/.config/omamobile/keyboard"
+EXTRA=(OMAMOBILE_OSK_GRACE=5)
+fake tuxosk 'echo "tuxosk runs"; exit 1'
+out=$(osk 2>"$t/err") || true
+[[ $out == $'tuxosk runs\nsqueekboard runs' ]] && grep -c 'tuxosk ended at its start (status 1): squeekboard instead' "$t/err" >/dev/null \
+  || fail "a TuxOSK that fails at its start brings squeekboard: $out"
+rm -f "$F/tuxosk"
+[[ $(osk which) == squeekboard ]] || fail "TuxOSK chosen and then removed: squeekboard"
+pass "TuxOSK: listed, chosen, run, stopped on a change, and squeekboard after a failed start or its removal"

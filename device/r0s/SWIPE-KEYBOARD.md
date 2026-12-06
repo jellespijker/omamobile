@@ -1,5 +1,7 @@
 # Swipe (glide) typing on the on-screen keyboard: what exists
 
+**Status (2026-12-06):** TuxOSK is packaged (`packages/tuxosk`, with the seat-listener and landscape fixes found on the S22) and is a third choice in Setup > Keyboard from `omamobile-shell` 0.2.168 (`omamobile-osk use tuxosk`); no hand edits are needed any more. Used daily on the S22. The research below is from before.
+
 Research only, 2026-12-04. Nothing was installed or changed on the phone or in any repository. The phone side today is Hyprland 0.57, squeekboard 1.43.1, the shell shows and hides the keyboard through `sm.puri.OSK0` (`packages/omamobile-shell/bin/omamobile-osk-watch`, `plugins/omamobile.keyboard/`), `hypr/phone.lua` matches the keyboard's layer by namespace `^osk$` (above the lock) and its virtual keyboard by name (`hl-virtual-keyboard-squeekboard`, `hl-virtual-keyboard-tactus`).
 
 Hyprland's binary (`strings /usr/bin/Hyprland`, 0.57.2 on the laptop) offers `zwp_input_method_manager_v2`, `zwp_virtual_keyboard_manager_v1`, `zwp_text_input_manager_v1` and `_v3`. It has **no input-method-v1** and **no `zphoc_device_state_v1`**. That rules out every KWin-path keyboard (Maliit, plasma-keyboard, fcitx5's KWin mode) and means upstream Stevia needs a patch to start.

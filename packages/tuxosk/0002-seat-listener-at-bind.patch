@@ -1,0 +1,182 @@
+From 420e6da08f9ddec3602e15b0e4402aac945c79c3 Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Sun, 6 Dec 2026 15:55:44 +0100
+Subject: [PATCH 2/3] Listen on the seat from its bind, so touch works on
+ Hyprland
+
+Hyprland sends wl_seat.capabilities once, right after the seat is bound,
+and resends it only when the set of capabilities changes. tuxosk added its
+seat listener after a second roundtrip, by which time libwayland had
+already dropped that event (a proxy with no listener drops its events).
+So tuxosk never asked for wl_touch or wl_pointer: the keyboard came up and
+drew, and no touch reached it. On phoc it works by accident: wlroots resends
+the capabilities whenever an input device is added, and tuxosk's own
+virtual keyboard is one.
+
+Also destroy the input method object the compositor marked unavailable
+before asking again.
+---
+ src/main.cpp | 129 +++++++++++++++++++++++++++------------------------
+ 1 file changed, 69 insertions(+), 60 deletions(-)
+
+diff --git a/src/main.cpp b/src/main.cpp
+index 0fe6591..9e4062e 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -514,11 +514,77 @@ static std::set<int> &modalIds() { static std::set<int> s; return s; }
+ 
+ // ---- registry / seat / im callbacks (free functions)
+ 
++// wl_seat.capabilities: Hyprland sends it once, right after the bind (wlroots resends it whenever an
++// input device is added, the virtual keyboard included), so the listener has to be on the seat before
++// the next roundtrip, or the event is dropped and the keyboard never gets wl_touch or wl_pointer.
++void seatCapabilities(void *, wl_seat *s, uint32_t caps) {
++    App &a = *gApp;
++    LOG("seat capabilities %u (touch %d, pointer %d)", caps, !!(caps & WL_SEAT_CAPABILITY_TOUCH), !!(caps & WL_SEAT_CAPABILITY_POINTER));
++    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !a.touch) {
++        a.touch = wl_seat_get_touch(s);
++        static wl_touch_listener tl{};
++        tl.down = [](void *, wl_touch *, uint32_t, uint32_t, wl_surface *sf, int32_t id, wl_fixed_t x, wl_fixed_t y) {
++            if (sf == gApp->msurf && sf) { modalIds().insert(id); gApp->ui->modalTouchDown((float)wl_fixed_to_double(x), (float)wl_fixed_to_double(y)); gApp->render(); return; }
++            if (sf != gApp->surf) return;
++            gApp->ui->touchDown(id, (float)wl_fixed_to_double(x), (float)wl_fixed_to_double(y)); gApp->render();
++        };
++        tl.up = [](void *, wl_touch *, uint32_t, uint32_t, int32_t id) {
++            if (!gApp->ui) return;
++            if (modalIds().erase(id)) { gApp->ui->modalTouchUp(); gApp->render(); return; }
++            gApp->ui->touchUp(id); gApp->render(); };
++        tl.motion = [](void *, wl_touch *, uint32_t, int32_t id, wl_fixed_t x, wl_fixed_t y) {
++            if (!gApp->ui || modalIds().count(id)) return;
++            gApp->ui->touchMotion(id, (float)wl_fixed_to_double(x), (float)wl_fixed_to_double(y)); gApp->render();
++        };
++        tl.frame = [](void *, wl_touch *) {};
++        tl.cancel = [](void *, wl_touch *) { modalIds().clear(); if (!gApp->ui) return; gApp->ui->touchCancelAll(); gApp->render(); };
++        tl.shape = [](void *, wl_touch *, int32_t, wl_fixed_t, wl_fixed_t) {};
++        tl.orientation = [](void *, wl_touch *, int32_t, wl_fixed_t) {};
++        wl_touch_add_listener(a.touch, &tl, nullptr);
++    }
++    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !a.pointer) {
++        a.pointer = wl_seat_get_pointer(s);
++        static wl_pointer_listener pl{};
++        static float px = 0, py = 0; static bool over = false, overM = false;
++        pl.enter = [](void *, wl_pointer *, uint32_t, wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
++            over = sf == gApp->surf; overM = sf && sf == gApp->msurf; px = (float)wl_fixed_to_double(x); py = (float)wl_fixed_to_double(y);
++        };
++        pl.leave = [](void *, wl_pointer *, uint32_t, wl_surface *) {
++            over = false; overM = false; if (gApp->mouseDown && gApp->ui) { gApp->mouseDown = false; gApp->ui->touchCancel(99); gApp->render(); }
++        };
++        pl.motion = [](void *, wl_pointer *, uint32_t, wl_fixed_t x, wl_fixed_t y) {
++            px = (float)wl_fixed_to_double(x); py = (float)wl_fixed_to_double(y);
++            if (gApp->mouseDown) { gApp->ui->touchMotion(99, px, py); gApp->render(); }
++        };
++        pl.button = [](void *, wl_pointer *, uint32_t, uint32_t, uint32_t btn, uint32_t st) {
++            if (overM && btn == 0x110) {
++                if (st == WL_POINTER_BUTTON_STATE_PRESSED) gApp->ui->modalTouchDown(px, py); else gApp->ui->modalTouchUp();
++                gApp->render(); return;
++            }
++            if (!over || btn != 0x110) return;
++            if (st == WL_POINTER_BUTTON_STATE_PRESSED) { gApp->mouseDown = true; gApp->ui->touchDown(99, px, py); }
++            else if (gApp->mouseDown) { gApp->mouseDown = false; gApp->ui->touchUp(99); }
++            gApp->render();
++        };
++        pl.axis = [](void *, wl_pointer *, uint32_t, uint32_t, wl_fixed_t) {};
++        pl.frame = [](void *, wl_pointer *) {};
++        pl.axis_source = [](void *, wl_pointer *, uint32_t) {};
++        pl.axis_stop = [](void *, wl_pointer *, uint32_t, uint32_t) {};
++        pl.axis_discrete = [](void *, wl_pointer *, uint32_t, int32_t) {};
++        wl_pointer_add_listener(a.pointer, &pl, nullptr);
++    }
++}
++void seatName(void *, wl_seat *, const char *) {}
++const wl_seat_listener seatListener = {seatCapabilities, seatName};
++
+ void regGlobal(void *, wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
+     App &a = *gApp;
+     if (!std::strcmp(iface, "wl_compositor")) a.comp = (wl_compositor *)wl_registry_bind(r, name, &wl_compositor_interface, std::min(ver, 4u));
+     else if (!std::strcmp(iface, "wl_shm")) a.shm = (wl_shm *)wl_registry_bind(r, name, &wl_shm_interface, 1);
+-    else if (!std::strcmp(iface, "wl_seat") && !a.seat) a.seat = (wl_seat *)wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 5u));
++    else if (!std::strcmp(iface, "wl_seat") && !a.seat) {
++        a.seat = (wl_seat *)wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 5u));
++        wl_seat_add_listener(a.seat, &seatListener, nullptr);
++    }
+     else if (!std::strcmp(iface, "zwlr_layer_shell_v1")) a.shell = (zwlr_layer_shell_v1 *)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
+     else if (!std::strcmp(iface, "zwp_input_method_manager_v2")) a.imMgr = (zwp_input_method_manager_v2 *)wl_registry_bind(r, name, &zwp_input_method_manager_v2_interface, 1);
+     else if (!std::strcmp(iface, "zwp_virtual_keyboard_manager_v1")) a.vkMgr = (zwp_virtual_keyboard_manager_v1 *)wl_registry_bind(r, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
+@@ -611,6 +677,7 @@ void connectIm() {
+         il.done = [](void *, zwp_input_method_v2 *) { gApp->imDone(); };
+         il.unavailable = [](void *, zwp_input_method_v2 *) {
+             std::fprintf(stderr, "input method unavailable (another IME running?); keys only\n");
++            if (gApp->im) zwp_input_method_v2_destroy(gApp->im);
+             gApp->im = nullptr; g_timeout_add(1000, [](gpointer) -> gboolean { connectIm(); return G_SOURCE_REMOVE; }, nullptr);
+         };
+         zwp_input_method_v2_add_listener(gApp->im, &il, nullptr);
+@@ -701,65 +768,7 @@ int main(int argc, char **argv) {
+         app.vk = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(app.vkMgr, app.seat);
+         setupKeymap(app);
+     }
+-    // touch + pointer (mouse emulates a finger for testing)
+-    static wl_seat_listener sl{};
+-    sl.capabilities = [](void *, wl_seat *s, uint32_t caps) {
+-        App &a = *gApp;
+-        if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !a.touch) {
+-            a.touch = wl_seat_get_touch(s);
+-            static wl_touch_listener tl{};
+-            tl.down = [](void *, wl_touch *, uint32_t, uint32_t, wl_surface *sf, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+-                if (sf == gApp->msurf && sf) { modalIds().insert(id); gApp->ui->modalTouchDown((float)wl_fixed_to_double(x), (float)wl_fixed_to_double(y)); gApp->render(); return; }
+-                if (sf != gApp->surf) return;
+-                gApp->ui->touchDown(id, (float)wl_fixed_to_double(x), (float)wl_fixed_to_double(y)); gApp->render();
+-            };
+-            tl.up = [](void *, wl_touch *, uint32_t, uint32_t, int32_t id) {
+-                if (modalIds().erase(id)) { gApp->ui->modalTouchUp(); gApp->render(); return; }
+-                gApp->ui->touchUp(id); gApp->render(); };
+-            tl.motion = [](void *, wl_touch *, uint32_t, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+-                if (modalIds().count(id)) return;
+-                gApp->ui->touchMotion(id, (float)wl_fixed_to_double(x), (float)wl_fixed_to_double(y)); gApp->render();
+-            };
+-            tl.frame = [](void *, wl_touch *) {};
+-            tl.cancel = [](void *, wl_touch *) { modalIds().clear(); gApp->ui->touchCancelAll(); gApp->render(); };
+-            tl.shape = [](void *, wl_touch *, int32_t, wl_fixed_t, wl_fixed_t) {};
+-            tl.orientation = [](void *, wl_touch *, int32_t, wl_fixed_t) {};
+-            wl_touch_add_listener(a.touch, &tl, nullptr);
+-        }
+-        if ((caps & WL_SEAT_CAPABILITY_POINTER) && !a.pointer) {
+-            a.pointer = wl_seat_get_pointer(s);
+-            static wl_pointer_listener pl{};
+-            static float px = 0, py = 0; static bool over = false, overM = false;
+-            pl.enter = [](void *, wl_pointer *, uint32_t, wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
+-                over = sf == gApp->surf; overM = sf && sf == gApp->msurf; px = (float)wl_fixed_to_double(x); py = (float)wl_fixed_to_double(y);
+-            };
+-            pl.leave = [](void *, wl_pointer *, uint32_t, wl_surface *) {
+-                over = false; overM = false; if (gApp->mouseDown) { gApp->mouseDown = false; gApp->ui->touchCancel(99); gApp->render(); }
+-            };
+-            pl.motion = [](void *, wl_pointer *, uint32_t, wl_fixed_t x, wl_fixed_t y) {
+-                px = (float)wl_fixed_to_double(x); py = (float)wl_fixed_to_double(y);
+-                if (gApp->mouseDown) { gApp->ui->touchMotion(99, px, py); gApp->render(); }
+-            };
+-            pl.button = [](void *, wl_pointer *, uint32_t, uint32_t, uint32_t btn, uint32_t st) {
+-                if (overM && btn == 0x110) {
+-                    if (st == WL_POINTER_BUTTON_STATE_PRESSED) gApp->ui->modalTouchDown(px, py); else gApp->ui->modalTouchUp();
+-                    gApp->render(); return;
+-                }
+-                if (!over || btn != 0x110) return;
+-                if (st == WL_POINTER_BUTTON_STATE_PRESSED) { gApp->mouseDown = true; gApp->ui->touchDown(99, px, py); }
+-                else if (gApp->mouseDown) { gApp->mouseDown = false; gApp->ui->touchUp(99); }
+-                gApp->render();
+-            };
+-            pl.axis = [](void *, wl_pointer *, uint32_t, uint32_t, wl_fixed_t) {};
+-            pl.frame = [](void *, wl_pointer *) {};
+-            pl.axis_source = [](void *, wl_pointer *, uint32_t) {};
+-            pl.axis_stop = [](void *, wl_pointer *, uint32_t, uint32_t) {};
+-            pl.axis_discrete = [](void *, wl_pointer *, uint32_t, int32_t) {};
+-            wl_pointer_add_listener(a.pointer, &pl, nullptr);
+-        }
+-    };
+-    sl.name = [](void *, wl_seat *, const char *) {};
+-    wl_seat_add_listener(app.seat, &sl, nullptr);
++    // touch + pointer: seatCapabilities(), listening since the seat was bound
+     wl_display_roundtrip(app.dpy);
+ 
+     // test control: $XDG_RUNTIME_DIR/tuxosk.fifo  (tap <label> | swipe <word> | hold <label> | state)
+-- 
+2.56.1
+

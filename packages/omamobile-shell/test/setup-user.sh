@@ -485,14 +485,23 @@ text = re.sub(r"(?m)^\s*//.*$", "", text)
 text = re.sub(r",(\s*[}\]])", r"\1", text)
 menu = json.loads(text)
 top = menu["setup.keyboard"]
-assert top["label"] == "Keyboard" and top["icon"] == "\U000f030c" and top["when"] == "command -v tactus", top
+assert top["label"] == "Keyboard" and top["icon"] == "\U000f030c" and top["when"] == "command -v tactus || command -v tuxosk", top
 assert "action" not in top, top
-for name, label in (("squeekboard", "Standard"), ("tactus", "Tactus")):
+for name, label in (("squeekboard", "Standard"), ("tactus", "Tactus"), ("tuxosk", "Swipe (TuxOSK)")):
     row = menu["setup.keyboard." + name]
     assert row["label"] == label and row["action"] == "omamobile-osk use " + name, row
     assert row["checked"] == "[[ $(omamobile-osk which) == %s ]]" % name, row
 PY
 [[ $(grep -c '"setup.keyboard"' "$H/.config/omarchy/extensions/omarchy-menu.jsonc") == 1 ]] || fail "Setup > Keyboard is added once"
+# A menu from before 0.2.168 (Standard and Tactus only) gets TuxOSK's row once, after Tactus's,
+# and the menu shows where either keyboard is installed
+m=$H/.config/omarchy/extensions/omarchy-menu.jsonc
+sed -i -e '/"setup.keyboard.tuxosk"/d' -e 's/"when":"command -v tactus || command -v tuxosk"}/"when":"command -v tactus"}/' "$m"
+rm -f "$H/.local/state/omarchy/done/omamobile-menu-keyboard-tuxosk"
+run; run
+[[ $(grep -c '"setup.keyboard.tuxosk"' "$m") == 1 && $(grep -c '"when":"command -v tactus || command -v tuxosk"}' "$m") == 1 ]] ||
+  fail "an older Setup > Keyboard gets TuxOSK's row, once"
+[[ $(grep -A1 '"setup.keyboard.tactus"' "$m" | grep -c '"setup.keyboard.tuxosk"') == 1 ]] || fail "TuxOSK's row comes after Tactus's"
 # A user from before 0.2.134: the line this script wrote is changed once, a line of their own is not
 ho2=$t/keyboard-old; mkdir -p "$ho2/.config/hypr" "$ho2/.config/omarchy/extensions" "$ho2/.local/state/omarchy/done"
 cp "$H"/.config/hypr/{looknfeel,monitors}.lua "$ho2/.config/hypr/"

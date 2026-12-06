@@ -108,10 +108,10 @@ o.launch_on_start(
 -- layout one of them lands on 124, which Hyprland's keymap reads as
 -- XF86PowerOff. Its keys share Hyprland's held-key state with the buttons,
 -- so an OSK key could act as the power key or leave it looking held (SUSPEND-
--- PLAN P5 h: the power key's bind stopped firing until a reload). Tactus, the
--- keyboard an owner may pick instead (omamobile-osk), is a virtual keyboard
--- too, named after its binary as squeekboard's is.
-local osk_devices = { "hl-virtual-keyboard-squeekboard", "hl-virtual-keyboard-tactus" }
+-- PLAN P5 h: the power key's bind stopped firing until a reload). Tactus and
+-- TuxOSK, the keyboards an owner may pick instead (omamobile-osk), are virtual
+-- keyboards too, named after their binaries as squeekboard's is.
+local osk_devices = { "hl-virtual-keyboard-squeekboard", "hl-virtual-keyboard-tactus", "hl-virtual-keyboard-tuxosk" }
 local hw_keys = { inclusive = false, list = osk_devices }
 hl.unbind("XF86PowerOff")
 o.bind("XF86PowerOff", "Power key", "omamobile-keys power-down", { locked = true, device = hw_keys })
@@ -167,6 +167,10 @@ hl.layer_rule({ match = { namespace = "^omamobile-fingerprint$" }, above_lock = 
 -- (patches/omarchy/0011), and a session lock otherwise hides every other
 -- surface, keyboards included.
 hl.layer_rule({ match = { namespace = "^osk$" }, above_lock = 2 })
+-- TuxOSK's keyboard (namespace "tuxosk") likewise. Its settings dialog
+-- ("tuxosk-dialog", hold space) stays below the lock: no keyboard settings
+-- from a locked phone.
+hl.layer_rule({ match = { namespace = "^tuxosk$" }, above_lock = 2 })
 
 -- Calls (omamobile.call) above the lock too, taking touches (2): a ringing
 -- call is answered from the lock screen, and the in-call controls stay

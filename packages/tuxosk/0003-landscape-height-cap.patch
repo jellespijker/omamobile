@@ -1,0 +1,442 @@
+From 6a7af318e46318206c42e1b6ef5943b4afd4247e Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Sun, 6 Dec 2026 15:57:02 +0100
+Subject: [PATCH 3/3] Cap the keyboard's height in landscape
+ (max_height_fraction)
+
+The rows are 12% of the width high, so on a phone turned on its side the
+keyboard (52 + 0.6 x width) was taller than the screen. In landscape the
+keyboard now takes at most max_height_fraction of the screen's height
+(default 0.45; 0 turns the cap off, else 0.2..1). Portrait is not capped.
+
+Landscape is a width nearer the output's long side. The sides come from
+xdg-output's logical size (bound at version 2, so a size change comes with
+its own done), else from the wl_output mode over its integer scale. Key
+labels shrink with keys lower than the portrait rows.
+---
+ CMakeLists.txt                       |   4 +-
+ protocols/xdg-output-unstable-v1.xml | 222 +++++++++++++++++++++++++++
+ src/layout.h                         |  21 ++-
+ src/main.cpp                         |  35 ++++-
+ src/settings.h                       |   6 +
+ src/ui.cpp                           |   4 +-
+ 6 files changed, 286 insertions(+), 6 deletions(-)
+ create mode 100644 protocols/xdg-output-unstable-v1.xml
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c30e34a..99b88ef 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -28,7 +28,7 @@ if(BUILD_WAYLAND)
+   set(GEN ${CMAKE_BINARY_DIR}/gen)
+   file(MAKE_DIRECTORY ${GEN})
+   set(GEN_SRCS)
+-  foreach(p input-method-unstable-v2 virtual-keyboard-unstable-v1 wlr-layer-shell-unstable-v1 xdg-shell)
++  foreach(p input-method-unstable-v2 virtual-keyboard-unstable-v1 wlr-layer-shell-unstable-v1 xdg-shell xdg-output-unstable-v1)
+     add_custom_command(OUTPUT ${GEN}/${p}-client-protocol.h ${GEN}/${p}-protocol.c
+       COMMAND ${WAYLAND_SCANNER} client-header ${CMAKE_SOURCE_DIR}/protocols/${p}.xml ${GEN}/${p}-client-protocol.h
+       COMMAND sed -i "s/namespace/name_space/g" ${GEN}/${p}-client-protocol.h
+@@ -39,7 +39,7 @@ if(BUILD_WAYLAND)
+ 
+   add_executable(tuxosk src/main.cpp ${GEN_SRCS})
+   set_source_files_properties(${GEN}/input-method-unstable-v2-protocol.c ${GEN}/virtual-keyboard-unstable-v1-protocol.c
+-    ${GEN}/wlr-layer-shell-unstable-v1-protocol.c ${GEN}/xdg-shell-protocol.c PROPERTIES LANGUAGE C)
++    ${GEN}/wlr-layer-shell-unstable-v1-protocol.c ${GEN}/xdg-shell-protocol.c ${GEN}/xdg-output-unstable-v1-protocol.c PROPERTIES LANGUAGE C)
+   set_target_properties(tuxosk PROPERTIES LINKER_LANGUAGE CXX)
+   target_include_directories(tuxosk PRIVATE ${GEN} ${WAYLAND_DEPS_INCLUDE_DIRS})
+   target_link_directories(tuxosk PRIVATE ${WAYLAND_DEPS_LIBRARY_DIRS})
+diff --git a/protocols/xdg-output-unstable-v1.xml b/protocols/xdg-output-unstable-v1.xml
+new file mode 100644
+index 0000000..a7306e4
+--- /dev/null
++++ b/protocols/xdg-output-unstable-v1.xml
+@@ -0,0 +1,222 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="xdg_output_unstable_v1">
++
++  <copyright>
++    Copyright © 2017 Red Hat Inc.
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <description summary="Protocol to describe output regions">
++    This protocol aims at describing outputs in a way which is more in line
++    with the concept of an output on desktop oriented systems.
++
++    Some information are more specific to the concept of an output for
++    a desktop oriented system and may not make sense in other applications,
++    such as IVI systems for example.
++
++    Typically, the global compositor space on a desktop system is made of
++    a contiguous or overlapping set of rectangular regions.
++
++    The logical_position and logical_size events defined in this protocol
++    might provide information identical to their counterparts already
++    available from wl_output, in which case the information provided by this
++    protocol should be preferred to their equivalent in wl_output. The goal is
++    to move the desktop specific concepts (such as output location within the
++    global compositor space, etc.) out of the core wl_output protocol.
++
++    Warning! The protocol described in this file is experimental and
++    backward incompatible changes may be made. Backward compatible
++    changes may be added together with the corresponding interface
++    version bump.
++    Backward incompatible changes are done by bumping the version
++    number in the protocol and interface names and resetting the
++    interface version. Once the protocol is to be declared stable,
++    the 'z' prefix and the version number in the protocol and
++    interface names are removed and the interface version number is
++    reset.
++  </description>
++
++  <interface name="zxdg_output_manager_v1" version="3">
++    <description summary="manage xdg_output objects">
++      A global factory interface for xdg_output objects.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the xdg_output_manager object">
++	Using this request a client can tell the server that it is not
++	going to use the xdg_output_manager object anymore.
++
++	Any objects already created through this instance are not affected.
++      </description>
++    </request>
++
++    <request name="get_xdg_output">
++      <description summary="create an xdg output from a wl_output">
++	This creates a new xdg_output object for the given wl_output.
++      </description>
++      <arg name="id" type="new_id" interface="zxdg_output_v1"/>
++      <arg name="output" type="object" interface="wl_output"/>
++    </request>
++  </interface>
++
++  <interface name="zxdg_output_v1" version="3">
++    <description summary="compositor logical output region">
++      An xdg_output describes part of the compositor geometry.
++
++      This typically corresponds to a monitor that displays part of the
++      compositor space.
++
++      For objects version 3 onwards, after all xdg_output properties have been
++      sent (when the object is created and when properties are updated), a
++      wl_output.done event is sent. This allows changes to the output
++      properties to be seen as atomic, even if they happen via multiple events.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the xdg_output object">
++	Using this request a client can tell the server that it is not
++	going to use the xdg_output object anymore.
++      </description>
++    </request>
++
++    <event name="logical_position">
++      <description summary="position of the output within the global compositor space">
++	The position event describes the location of the wl_output within
++	the global compositor space.
++
++	The logical_position event is sent after creating an xdg_output
++	(see xdg_output_manager.get_xdg_output) and whenever the location
++	of the output changes within the global compositor space.
++      </description>
++      <arg name="x" type="int"
++	   summary="x position within the global compositor space"/>
++      <arg name="y" type="int"
++	   summary="y position within the global compositor space"/>
++    </event>
++
++    <event name="logical_size">
++      <description summary="size of the output in the global compositor space">
++	The logical_size event describes the size of the output in the
++	global compositor space.
++
++	Most regular Wayland clients should not pay attention to the
++	logical size and would rather rely on xdg_shell interfaces.
++
++	Some clients such as Xwayland, however, need this to configure
++	their surfaces in the global compositor space as the compositor
++	may apply a different scale from what is advertised by the output
++	scaling property (to achieve fractional scaling, for example).
++
++	For example, for a wl_output mode 3840×2160 and a scale factor 2:
++
++	- A compositor not scaling the monitor viewport in its compositing space
++	  will advertise a logical size of 3840×2160,
++
++	- A compositor scaling the monitor viewport with scale factor 2 will
++	  advertise a logical size of 1920×1080,
++
++	- A compositor scaling the monitor viewport using a fractional scale of
++	  1.5 will advertise a logical size of 2560×1440.
++
++	For example, for a wl_output mode 1920×1080 and a 90 degree rotation,
++	the compositor will advertise a logical size of 1080x1920.
++
++	The logical_size event is sent after creating an xdg_output
++	(see xdg_output_manager.get_xdg_output) and whenever the logical
++	size of the output changes, either as a result of a change in the
++	applied scale or because of a change in the corresponding output
++	mode(see wl_output.mode) or transform (see wl_output.transform).
++      </description>
++      <arg name="width" type="int"
++	   summary="width in global compositor space"/>
++      <arg name="height" type="int"
++	   summary="height in global compositor space"/>
++    </event>
++
++    <event name="done" deprecated-since="3">
++      <description summary="all information about the output have been sent">
++	This event is sent after all other properties of an xdg_output
++	have been sent.
++
++	This allows changes to the xdg_output properties to be seen as
++	atomic, even if they happen via multiple events.
++
++	For objects version 3 onwards, this event is deprecated. Compositors
++	are not required to send it anymore and must send wl_output.done
++	instead.
++      </description>
++    </event>
++
++    <!-- Version 2 additions -->
++
++    <event name="name" since="2">
++      <description summary="name of this output">
++	Many compositors will assign names to their outputs, show them to the
++	user, allow them to be configured by name, etc. The client may wish to
++	know this name as well to offer the user similar behaviors.
++
++	The naming convention is compositor defined, but limited to
++	alphanumeric characters and dashes (-). Each name is unique among all
++	wl_output globals, but if a wl_output global is destroyed the same name
++	may be reused later. The names will also remain consistent across
++	sessions with the same hardware and software configuration.
++
++	Examples of names include 'HDMI-A-1', 'WL-1', 'X11-1', etc. However, do
++	not assume that the name is a reflection of an underlying DRM
++	connector, X11 connection, etc.
++
++	The name event is sent after creating an xdg_output (see
++	xdg_output_manager.get_xdg_output). This event is only sent once per
++	xdg_output, and the name does not change over the lifetime of the
++	wl_output global.
++
++        This event is deprecated, instead clients should use wl_output.name.
++        Compositors must still support this event.
++      </description>
++      <arg name="name" type="string" summary="output name"/>
++    </event>
++
++    <event name="description" since="2">
++      <description summary="human-readable description of this output">
++	Many compositors can produce human-readable descriptions of their
++	outputs.  The client may wish to know this description as well, to
++	communicate the user for various purposes.
++
++	The description is a UTF-8 string with no convention defined for its
++	contents. Examples might include 'Foocorp 11" Display' or 'Virtual X11
++	output via :1'.
++
++	The description event is sent after creating an xdg_output (see
++	xdg_output_manager.get_xdg_output) and whenever the description
++	changes. The description is optional, and may not be sent at all.
++
++	For objects of version 2 and lower, this event is only sent once per
++	xdg_output, and the description does not change over the lifetime of
++	the wl_output global.
++
++	This event is deprecated, instead clients should use
++	wl_output.description. Compositors must still support this event.
++      </description>
++      <arg name="description" type="string" summary="output description"/>
++    </event>
++
++  </interface>
++</protocol>
+diff --git a/src/layout.h b/src/layout.h
+index 800df50..a6ef390 100644
+--- a/src/layout.h
++++ b/src/layout.h
+@@ -1,6 +1,8 @@
+ // Key geometry for the keyboard pages. All coordinates are logical pixels, origin top-left of the surface.
+ #pragma once
++#include <algorithm>
+ #include <array>
++#include <cmath>
+ #include <string>
+ #include <vector>
+ 
+@@ -32,7 +34,24 @@ public:
+     // total logical height for a given width (rows stay finger sized on any phone width)
+     static float heightFor(float width) { return kStrip + 5 * rowHeight(width) + 6; }
+     static inline float heightScale = 1.0f;   // 1 normal, ~1.12 for the "taller keys" setting
+-    static float rowHeight(float width) { return width * 0.120f * heightScale; }
++    static float rowHeight(float width) {
++        const float rh = width * 0.120f * heightScale;
++        const float cap = maxHeightFor(width);
++        return cap > 0 ? std::min(rh, std::max(kMinRow, (cap - kStrip - 6) / 5)) : rh;
++    }
++    // Landscape cap. outLong/outShort: the output's two sides (logical pixels, or any unit with the same
++    // aspect ratio as a fallback), 0 unknown. A width nearer the long side is landscape: the keyboard then
++    // takes at most maxHeightFraction of the output's height. Portrait is never capped.
++    static inline float outLong = 0, outShort = 0;
++    static inline float maxHeightFraction = 0.45f;   // 0 = no cap
++    static constexpr float kMinRow = 16;
++    static bool landscape(float width) {
++        return outLong > 0 && outShort > 0 && outLong > outShort && std::fabs(width - outLong) < std::fabs(width - outShort);
++    }
++    static float maxHeightFor(float width) {
++        if (maxHeightFraction <= 0 || !landscape(width)) return 0;
++        return maxHeightFraction * width * outShort / outLong;   // output height, scaled by width / long side
++    }
+ 
+     void build(Page page, float w, float h, const Context &ctx);
+     const std::vector<Key> &keys() const { return keys_; }
+diff --git a/src/main.cpp b/src/main.cpp
+index 9e4062e..193f396 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -28,6 +28,7 @@
+ #include "ui.h"
+ #include "virtual-keyboard-unstable-v1-client-protocol.h"
+ #include "wlr-layer-shell-unstable-v1-client-protocol.h"
++#include "xdg-output-unstable-v1-client-protocol.h"
+ 
+ namespace {
+ 
+@@ -93,6 +94,10 @@ struct App : Output {
+     wl_shm *shm = nullptr;
+     wl_seat *seat = nullptr;
+     wl_output *output = nullptr;
++    zxdg_output_manager_v1 *xoMgr = nullptr;
++    zxdg_output_v1 *xo = nullptr;
++    int modeW = 0, modeH = 0;          // wl_output mode, device pixels, untransformed
++    int xoW = 0, xoH = 0, xoPendW = 0, xoPendH = 0;   // xdg-output logical size (follows rotation)
+     zwlr_layer_shell_v1 *shell = nullptr;
+     zwp_input_method_manager_v2 *imMgr = nullptr;
+     zwp_virtual_keyboard_manager_v1 *vkMgr = nullptr;
+@@ -468,8 +473,21 @@ struct App : Output {
+         wl_surface_commit(surf);
+         curW = 0; configured = false;
+     }
++    // The output's sides for the landscape cap: xdg-output's logical size when the compositor has it,
++    // else the mode over wl_output's (integer) scale. Only the aspect ratio and which side the
++    // keyboard's width is nearer matter, so the rough fallback is good enough.
++    void outputChanged() {
++        float a = 0, b = 0;
++        if (xoW > 0 && xoH > 0) { a = (float)xoW; b = (float)xoH; }
++        else if (modeW > 0 && modeH > 0) { a = (float)modeW / outScale; b = (float)modeH / outScale; }
++        Layout::outLong = std::max(a, b);
++        Layout::outShort = std::min(a, b);
++        LOG("output sides %.0fx%.0f", Layout::outLong, Layout::outShort);
++        if (surf && ls && curW > 0 && (int)std::ceil(Layout::heightFor((float)curW)) != reqH) relayout();
++    }
+     void applyLook() {
+         Layout::heightScale = (cfg.tall ? 1.12f : 1.0f) * cfg.heightScale;
++        Layout::maxHeightFraction = cfg.maxHeightFraction;
+         ui->setTheme(cfg.light ? Ui::lightTheme() : Theme());
+         eng->setAutocorrect(cfg.autocorrect);
+         eng->setAutocap(cfg.autocap);
+@@ -588,12 +606,13 @@ void regGlobal(void *, wl_registry *r, uint32_t name, const char *iface, uint32_
+     else if (!std::strcmp(iface, "zwlr_layer_shell_v1")) a.shell = (zwlr_layer_shell_v1 *)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
+     else if (!std::strcmp(iface, "zwp_input_method_manager_v2")) a.imMgr = (zwp_input_method_manager_v2 *)wl_registry_bind(r, name, &zwp_input_method_manager_v2_interface, 1);
+     else if (!std::strcmp(iface, "zwp_virtual_keyboard_manager_v1")) a.vkMgr = (zwp_virtual_keyboard_manager_v1 *)wl_registry_bind(r, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
++    else if (!std::strcmp(iface, "zxdg_output_manager_v1")) a.xoMgr = (zxdg_output_manager_v1 *)wl_registry_bind(r, name, &zxdg_output_manager_v1_interface, std::min(ver, 2u));
+     else if (!std::strcmp(iface, "wl_output") && !a.output) {
+         a.output = (wl_output *)wl_registry_bind(r, name, &wl_output_interface, std::min(ver, 2u));
+         wl_output_listener ol{};
+         ol.geometry = [](void *, wl_output *, int, int, int, int, int, const char *, const char *, int) {};
+-        ol.mode = [](void *, wl_output *, uint32_t flags, int w, int, int) { if (flags & WL_OUTPUT_MODE_CURRENT) gApp->outW = w; };
+-        ol.done = [](void *, wl_output *) {};
++        ol.mode = [](void *, wl_output *, uint32_t flags, int w, int h, int) { if (flags & WL_OUTPUT_MODE_CURRENT) { gApp->outW = w; gApp->modeW = w; gApp->modeH = h; } };
++        ol.done = [](void *, wl_output *) { gApp->outputChanged(); };
+         ol.scale = [](void *, wl_output *, int s) {
+             gApp->outScale = std::max(1, s);
+             if (gApp->surf && gApp->ui->scale() != gApp->outScale) {
+@@ -746,6 +765,18 @@ int main(int argc, char **argv) {
+     wl_display_roundtrip(app.dpy);
+     wl_display_roundtrip(app.dpy);
+     if (!app.comp || !app.shm || !app.seat || !app.shell) { std::fprintf(stderr, "missing wl_compositor/wl_shm/wl_seat/layer-shell\n"); return 1; }
++    if (app.xoMgr && app.output) {
++        // version 2: logical_size + done on every change (Hyprland resends them when the output turns)
++        app.xo = zxdg_output_manager_v1_get_xdg_output(app.xoMgr, app.output);
++        static const zxdg_output_v1_listener xl = {
++            [](void *, zxdg_output_v1 *, int32_t, int32_t) {},
++            [](void *, zxdg_output_v1 *, int32_t w, int32_t h) { gApp->xoPendW = w; gApp->xoPendH = h; },
++            [](void *, zxdg_output_v1 *) { gApp->xoW = gApp->xoPendW; gApp->xoH = gApp->xoPendH; gApp->outputChanged(); },
++            [](void *, zxdg_output_v1 *, const char *) {},
++            [](void *, zxdg_output_v1 *, const char *) {}};
++        zxdg_output_v1_add_listener(app.xo, &xl, nullptr);
++        wl_display_roundtrip(app.dpy);
++    }
+     if (!app.imMgr) std::fprintf(stderr, "warning: no input-method-v2: keys only\n");
+     if (!app.vkMgr) std::fprintf(stderr, "warning: no virtual-keyboard-v1\n");
+ 
+diff --git a/src/settings.h b/src/settings.h
+index 9adf937..24e734f 100644
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -14,6 +14,7 @@ struct Settings {
+     bool light = false;          // light theme
+     bool tall = false;           // taller keys
+     float heightScale = 1.0f;    // height_scale=<0.5..2.5>: multiplies the key rows' height (on top of tall_keys)
++    float maxHeightFraction = 0.45f;  // max_height_fraction=<0.2..1> (0 = off): landscape cap, share of the screen's height
+     bool reduceMotion = false;   // no animations
+     std::string lang = "en";
+ 
+@@ -35,6 +36,10 @@ struct Settings {
+                 const float f = std::strtof(v.c_str(), nullptr);
+                 if (f >= 0.5f && f <= 2.5f) heightScale = f;
+             }
++            else if (k == "max_height_fraction") {
++                const float f = std::strtof(v.c_str(), nullptr);
++                if (f == 0.0f || (f >= 0.2f && f <= 1.0f)) maxHeightFraction = f;
++            }
+             else if (k == "reduce_motion") reduceMotion = on(v);
+             else if (k == "language" && !v.empty()) lang = v;
+         }
+@@ -48,5 +53,6 @@ struct Settings {
+           << "\nautocap=" << b(autocap) << "\nkey_preview=" << b(preview) << "\nlight_theme=" << b(light)
+           << "\ntall_keys=" << b(tall) << "\nreduce_motion=" << b(reduceMotion) << "\n";
+         o << "height_scale=" << heightScale << "\n";
++        o << "max_height_fraction=" << maxHeightFraction << "\n";
+     }
+ };
+diff --git a/src/ui.cpp b/src/ui.cpp
+index cf7d407..e3f0564 100644
+--- a/src/ui.cpp
++++ b/src/ui.cpp
+@@ -190,7 +190,9 @@ void Ui::drawKey(cairo_t *cr, int i, bool pressed) {
+     default: {
+         const std::string l = labelFor(k);
+         const bool digit = page_ == Page::Letters && l.size() == 1 && std::isdigit((unsigned char)l[0]);
+-        const double size = k.small ? 15 : digit ? 19 : (l.size() > 2 ? 17 : 24);
++        // labels shrink with keys lower than the portrait rows (the landscape cap)
++        const double fit = std::min(1.0, std::max(0.55, h / 36.0));
++        const double size = (k.small ? 15 : digit ? 19 : (l.size() > 2 ? 17 : 24)) * fit;
+         text(cr, l, cx, cy - (k.small ? 0 : 1), size, false, digit ? th_.dim : th_.text);
+     }
+     }
+-- 
+2.56.1
+

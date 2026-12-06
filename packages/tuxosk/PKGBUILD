@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: 0BSD
+#
+# TuxOSK, an on-screen keyboard with swipe typing, a suggestion strip and
+# autocorrect (English), for an owner to pick instead of squeekboard in
+# Setup > Keyboard (omamobile-shell's omamobile-osk). Opt-in: nothing depends
+# on it, and the root image doesn't install it. Built and used on the
+# Galaxy S22 (device/r0s/SWIPE-KEYBOARD.md); nothing in it is specific to
+# that phone.
+#
+# Pinned to the upstream commit that was reviewed (2026-12-05): no network
+# access, no command execution, writes only under ~/.config/tuxosk and
+# ~/.local/share/tuxosk (and, only with --ctl, a test FIFO in
+# $XDG_RUNTIME_DIR). Patches:
+#  - 0001: height_scale=<0.5..2.5> in ~/.config/tuxosk/config, a bigger
+#    keyboard than the "Taller keys" setting's 1.12 allows.
+#  - 0002: Hyprland sends wl_seat.capabilities only once, right after the
+#    bind; upstream added its seat listener a roundtrip later, so the event
+#    was dropped and the keyboard drew but never got touch or pointer input.
+#  - 0003: max_height_fraction=<0.2..1|0> (default 0.45) caps the keyboard's
+#    height in landscape, where rows of 12% of the width made it taller than
+#    the screen; brings xdg-output-unstable-v1.xml (wayland-protocols, MIT).
+# Upstream's osk-select and its launcher entry switch phosh's keyboard
+# through mobi.phosh.OSK.service and are left out: on Omamobile the switch is
+# omamobile-osk (omamobile-shell 0.2.168 or later).
+
+pkgname=tuxosk
+_commit=446955d96b84e21f56e6b21d1b30a42491de5b0e
+pkgver=0.1.0.r4.g446955d
+pkgrel=3
+pkgdesc='On-screen keyboard for Wayland phones with swipe typing, suggestions and autocorrect'
+arch=(aarch64)
+url='https://github.com/Mandrusian/tuxosk'
+# MIT code; data/en.txt (FrequencyWords) is CC-BY-SA-4.0
+license=(MIT CC-BY-SA-4.0)
+depends=(cairo glib2 wayland libxkbcommon gcc-libs glibc)
+makedepends=(cmake ninja pkgconf)
+optdepends=('omamobile-shell>=0.2.168: choose it in Setup > Keyboard')
+source=("$pkgname-$_commit.tar.gz::https://github.com/Mandrusian/tuxosk/archive/$_commit.tar.gz"
+        0001-height-scale.patch
+        0002-seat-listener-at-bind.patch
+        0003-landscape-height-cap.patch)
+sha256sums=('ab9acb89fd09d658823a162f15c5267407ea9ba55e843d2ded7622b729307b86'
+            'f5f89d5cd4c1c6554bd18746e1d8730e503bc07b0dcca1eea3767397bee4a69e'
+            '63d9eb0bff88a567e1e12d22bcb0f572dcf2ef1242e3de3859b002e4516c87b0'
+            '66ac49588c6b6f0f17aa2f97bc6074ce28a0b37e6858b09d2843a900f8e2ccd4')
+
+prepare() {
+  cd "$pkgname-$_commit"
+  patch -Np1 -i ../0001-height-scale.patch
+  patch -Np1 -i ../0002-seat-listener-at-bind.patch
+  patch -Np1 -i ../0003-landscape-height-cap.patch
+}
+
+build() {
+  cmake -S "$pkgname-$_commit" -B build -G Ninja \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_BUILD_TYPE=None \
+    -DBUILD_WAYLAND=ON
+  cmake --build build
+}
+
+check() {
+  ctest --test-dir build --output-on-failure
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+  rm -f "$pkgdir/usr/bin/osk-select" "$pkgdir/usr/share/applications/osk-select.desktop"
+  rmdir --ignore-fail-on-non-empty "$pkgdir/usr/share/applications" 2>/dev/null || true
+  cd "$pkgname-$_commit"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 NOTICE "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
+}

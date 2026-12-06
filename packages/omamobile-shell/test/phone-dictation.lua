@@ -52,8 +52,8 @@ local function find(keys)
 end
 local function not_osk(b)
   local d = b.opts.device
-  return d ~= nil and d.inclusive == false and #d.list == 2 and d.list[1] == "hl-virtual-keyboard-squeekboard"
-    and d.list[2] == "hl-virtual-keyboard-tactus"
+  return d ~= nil and d.inclusive == false and #d.list == 3 and d.list[1] == "hl-virtual-keyboard-squeekboard"
+    and d.list[2] == "hl-virtual-keyboard-tactus" and d.list[3] == "hl-virtual-keyboard-tuxosk"
 end
 local space, f9 = find("ALT + SPACE"), find("F9")
 for _, b in ipairs(f9) do
