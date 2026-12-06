@@ -1,0 +1,11 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Stage omamobile-r0s-camera into DESTDIR: vendor/X to /usr/lib/X, share/X to
+# /usr/share/X.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+destination=${1:?Usage: ./install DESTDIR}
+[[ $destination == /* && $destination != "/" ]] || { echo "Use an absolute staging directory" >&2; exit 1; }
+while IFS= read -r -d '' file; do install -Dm644 "$file" "$destination/usr/lib/${file#vendor/}"; done < <(find vendor -type f -print0)
+while IFS= read -r -d '' file; do install -Dm644 "$file" "$destination/usr/share/${file#share/}"; done < <(find share -type f -print0)
+install -Dm644 LICENSE "$destination/usr/share/licenses/omamobile-r0s-camera/LICENSE"

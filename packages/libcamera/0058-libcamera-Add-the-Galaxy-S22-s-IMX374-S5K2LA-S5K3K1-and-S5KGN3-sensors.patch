@@ -1,0 +1,387 @@
+From 8d512c1e3382fa9a72c2a79bd8cb94ad56682e2e Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Sat, 5 Dec 2026 16:52:00 +0100
+Subject: [PATCH] libcamera: Add the Galaxy S22's IMX374, S5K2LA, S5K3K1 and
+ S5KGN3 sensors
+
+The Samsung Galaxy S22 (Exynos 2200) captures raw Bayer frames from its
+four cameras through the gs201-csis receiver driver, which the simple
+pipeline handler already matches with the software ISP: the Sony IMX374
+(front), the Samsung S5K2LA (rear ultrawide), S5K3K1 (rear 3x telephoto)
+and S5KGN3 (rear wide).
+
+Add their camera sensor helpers. The Samsung parts take the linear
+analogue gain code / 32 (0x20 is 1x), as the other Samsung sensors here.
+The IMX374's gain code runs from 0 to 0x380 with gain = 1024 /
+(1024 - code), the model of the vendor's driver, so 1x to 8x. Black
+levels are 64 at 10 bits, not measured on this phone yet.
+
+Add their sensor properties: unit cells from the phone maker's physical
+sizes over the pixel arrays (1.22 um, 1.4 um, 1.0 um and 1.0 um), the
+kernel drivers' test pattern menus (off, solid colour and, on the
+Samsung parts, the SMIA colour bars) and two-frame control delays.
+
+Add uncalibrated tuning files for the simple IPA: the identity colour
+matrix so the saturation default applies, the contrast and saturation
+defaults and noise reduction of the other phones' Samsung sensors.
+Contrast autofocus on the wide and telephoto cameras, through their
+AK737x lens drivers (V4L2 lens subdevs linked to the sensors through
+lens-focus), with the scan steps of the Pixel 7 Pro's main camera. The
+front camera's lens has no driver yet and the ultrawide is fixed focus.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ipa/libipa/camera_sensor_helper.cpp       | 55 +++++++++++++++++
+ src/ipa/simple/data/imx374.yaml               | 31 ++++++++++
+ src/ipa/simple/data/meson.build               |  4 ++
+ src/ipa/simple/data/s5k2la.yaml               | 30 ++++++++++
+ src/ipa/simple/data/s5k3k1.yaml               | 35 ++++++++++++
+ src/ipa/simple/data/s5kgn3.yaml               | 35 ++++++++++++
+ .../sensor/camera_sensor_properties.cpp       | 59 +++++++++++++++++++
+ 7 files changed, 249 insertions(+)
+ create mode 100644 src/ipa/simple/data/imx374.yaml
+ create mode 100644 src/ipa/simple/data/s5k2la.yaml
+ create mode 100644 src/ipa/simple/data/s5k3k1.yaml
+ create mode 100644 src/ipa/simple/data/s5kgn3.yaml
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index aab98a1..0626014 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -617,6 +617,22 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx335", CameraSensorHelperImx335)
+ 
++class CameraSensorHelperImx374 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx374()
++	{
++		/* 64 at 10 bits, as Sony's other sensors (not measured yet). */
++		blackLevel_ = 4096;
++		/*
++		 * The vendor driver's model (is-cis-imx374.c): code 0 to 0x380,
++		 * gain = 1024 / (1024 - code), so 1x to 8x.
++		 */
++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx374", CameraSensorHelperImx374)
++
+ class CameraSensorHelperImx386 : public CameraSensorHelper
+ {
+ public:
+@@ -844,6 +860,32 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov13858", CameraSensorHelperOv13858)
+ 
++class CameraSensorHelperS5k2la : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5k2la()
++	{
++		/* 64 at 10 bits, as Samsung's other sensors (not measured yet). */
++		blackLevel_ = 4096;
++		/* Code / 32: 0x20 is 1x, 0x200 is 16x. */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("s5k2la", CameraSensorHelperS5k2la)
++
++class CameraSensorHelperS5k3k1 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5k3k1()
++	{
++		/* 64 at 10 bits, as Samsung's other sensors (not measured yet). */
++		blackLevel_ = 4096;
++		/* Code / 32: 0x20 is 1x, 0x200 is 16x. */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("s5k3k1", CameraSensorHelperS5k3k1)
++
+ class CameraSensorHelperS5k3j1 : public CameraSensorHelper
+ {
+ public:
+@@ -883,6 +925,19 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("s5kgn1", CameraSensorHelperS5kgn1)
+ 
++class CameraSensorHelperS5kgn3 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5kgn3()
++	{
++		/* 64 at 10 bits, as Samsung's other sensors (not measured yet). */
++		blackLevel_ = 4096;
++		/* Code / 32: 0x20 is 1x, 0x800 is 64x. */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("s5kgn3", CameraSensorHelperS5kgn3)
++
+ class CameraSensorHelperS5kgn8 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/ipa/simple/data/imx374.yaml b/src/ipa/simple/data/imx374.yaml
+new file mode 100644
+index 0000000..cbdde69
+--- /dev/null
++++ b/src/ipa/simple/data/imx374.yaml
+@@ -0,0 +1,31 @@
++# SPDX-License-Identifier: CC0-1.0
++#
++# Sony IMX374 (the Galaxy S22's front camera), not calibrated yet. The
++# black level comes from the sensor's helper. No autofocus: the module's
++# lens driver is not supported, so the lens stays at its resting position.
++#
++# The colour matrix is the identity until a calibration, so the saturation
++# default applies.
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++  - Awb:
++  - Ccm:
++      ccms:
++        - ct: 5000
++          ccm: [ 1, 0, 0,
++                 0, 1, 0,
++                 0, 0, 1 ]
++  # Defaults for applications that do not set the controls.
++  - Adjust:
++      contrast: 1.2
++      saturation: 1.1
++  # Luma and chroma noise reduction and sharpening, scaled with the gain
++  - Detail:
++      sharpen: 0.6
++      denoise: 0.015
++      chromaDenoise: 0.03
++  - Agc:
++...
+diff --git a/src/ipa/simple/data/meson.build b/src/ipa/simple/data/meson.build
+index eaef79f..1963a11 100644
+--- a/src/ipa/simple/data/meson.build
++++ b/src/ipa/simple/data/meson.build
+@@ -1,10 +1,14 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ conf_files = files([
++    'imx374.yaml',
+     'imx386.yaml',
++    's5k2la.yaml',
+     's5k3j1.yaml',
++    's5k3k1.yaml',
+     's5kgm5.yaml',
+     's5kgn1.yaml',
++    's5kgn3.yaml',
+     's5kgn8.yaml',
+     'uncalibrated.yaml',
+ ])
+diff --git a/src/ipa/simple/data/s5k2la.yaml b/src/ipa/simple/data/s5k2la.yaml
+new file mode 100644
+index 0000000..a8145d3
+--- /dev/null
++++ b/src/ipa/simple/data/s5k2la.yaml
+@@ -0,0 +1,30 @@
++# SPDX-License-Identifier: CC0-1.0
++#
++# Samsung S5K2LA (the Galaxy S22's rear ultrawide), not calibrated yet. The
++# black level comes from the sensor's helper. Fixed focus: no Af.
++#
++# The colour matrix is the identity until a calibration, so the saturation
++# default applies.
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++  - Awb:
++  - Ccm:
++      ccms:
++        - ct: 5000
++          ccm: [ 1, 0, 0,
++                 0, 1, 0,
++                 0, 0, 1 ]
++  # Defaults for applications that do not set the controls.
++  - Adjust:
++      contrast: 1.2
++      saturation: 1.1
++  # Luma and chroma noise reduction and sharpening, scaled with the gain
++  - Detail:
++      sharpen: 0.6
++      denoise: 0.015
++      chromaDenoise: 0.03
++  - Agc:
++...
+diff --git a/src/ipa/simple/data/s5k3k1.yaml b/src/ipa/simple/data/s5k3k1.yaml
+new file mode 100644
+index 0000000..1821ca0
+--- /dev/null
++++ b/src/ipa/simple/data/s5k3k1.yaml
+@@ -0,0 +1,35 @@
++# SPDX-License-Identifier: CC0-1.0
++#
++# Samsung S5K3K1 (the Galaxy S22's rear 3x telephoto), not calibrated yet. The
++# black level comes from the sensor's helper. Contrast autofocus through the
++# module's AK737x lens driver.
++#
++# The colour matrix is the identity until a calibration, so the saturation
++# default applies.
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++  - Awb:
++  - Ccm:
++      ccms:
++        - ct: 5000
++          ccm: [ 1, 0, 0,
++                 0, 1, 0,
++                 0, 0, 1 ]
++  # Defaults for applications that do not set the controls.
++  - Adjust:
++      contrast: 1.2
++      saturation: 1.1
++  # Luma and chroma noise reduction and sharpening, scaled with the gain
++  - Detail:
++      sharpen: 0.6
++      denoise: 0.015
++      chromaDenoise: 0.03
++  - Agc:
++  # Contrast autofocus, with the scan steps of the Pixel 7 Pro's main camera
++  - Af:
++      coarseSteps: 8
++      fineSteps: 32
++...
+diff --git a/src/ipa/simple/data/s5kgn3.yaml b/src/ipa/simple/data/s5kgn3.yaml
+new file mode 100644
+index 0000000..ddc18a1
+--- /dev/null
++++ b/src/ipa/simple/data/s5kgn3.yaml
+@@ -0,0 +1,35 @@
++# SPDX-License-Identifier: CC0-1.0
++#
++# Samsung S5KGN3 (the Galaxy S22's rear wide camera), not calibrated yet. The
++# black level comes from the sensor's helper. Contrast autofocus through the
++# module's AK7377 lens driver.
++#
++# The colour matrix is the identity until a calibration, so the saturation
++# default applies.
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++  - Awb:
++  - Ccm:
++      ccms:
++        - ct: 5000
++          ccm: [ 1, 0, 0,
++                 0, 1, 0,
++                 0, 0, 1 ]
++  # Defaults for applications that do not set the controls.
++  - Adjust:
++      contrast: 1.2
++      saturation: 1.1
++  # Luma and chroma noise reduction and sharpening, scaled with the gain
++  - Detail:
++      sharpen: 0.6
++      denoise: 0.015
++      chromaDenoise: 0.03
++  - Agc:
++  # Contrast autofocus, with the scan steps of the Pixel 7 Pro's main camera
++  - Af:
++      coarseSteps: 8
++      fineSteps: 32
++...
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index a2502a2..389f4c3 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -261,6 +261,20 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 			.testPatternModes = {},
+ 			.sensorDelays = { },
+ 		} },
++		{ "imx374", {
++			/* 4.45 mm over 3648 pixels (the phone maker's figures) */
++			.unitCellSize = { 1220, 1220 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeSolidColor, 1 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "imx386", {
+ 			.unitCellSize = { 1250, 1250 },
+ 			.testPatternModes = {
+@@ -519,6 +533,36 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 			},
+ 			.sensorDelays = { },
+ 		} },
++		{ "s5k2la", {
++			/* 5.64 mm over 4032 pixels (the phone maker's figures) */
++			.unitCellSize = { 1400, 1400 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeSolidColor, 1 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
++		{ "s5k3k1", {
++			/* 3.65 mm over 3648 pixels (the phone maker's figures) */
++			.unitCellSize = { 1000, 1000 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeSolidColor, 1 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "s5k3j1", {
+ 			.unitCellSize = { 1220, 1220 },
+ 			.testPatternModes = {},
+@@ -549,6 +593,21 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 2
+ 			},
+ 		} },
++		{ "s5kgn3", {
++			/* 8.16 mm over 8160 pixels (the phone maker's figures) */
++			.unitCellSize = { 1000, 1000 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeSolidColor, 1 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "s5kgn8", {
+ 			.unitCellSize = {},
+ 			.testPatternModes = {},
+-- 
+2.56.1
+

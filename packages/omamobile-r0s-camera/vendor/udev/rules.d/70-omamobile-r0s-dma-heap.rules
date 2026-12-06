@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+# libcamera's software ISP (and PipeWire's libcamera plugin in the user's
+# WirePlumber) allocates its buffers from the DMA-BUF heaps, which are
+# root-only by default: without this a user session lists the cameras but
+# gets no stream ("Could not open any dma-buf provider"). As the Pixel 7
+# Pro's omamobile-device-cheetah rule.
+SUBSYSTEM=="dma_heap", KERNEL=="system|reserved|default_cma_region|linux,cma", GROUP="video", MODE="0660", TAG+="uaccess"

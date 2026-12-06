@@ -1,0 +1,22 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { echo "not ok - $*" >&2; exit 1; }
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+./install "$tmp/root"
+for f in usr/lib/modprobe.d/omamobile-r0s-camera.conf usr/lib/udev/rules.d/70-omamobile-r0s-dma-heap.rules \
+  usr/share/wireplumber/wireplumber.conf.d/50-omamobile-r0s-cameras.conf; do
+  [[ -f $tmp/root/$f ]] || fail "$f"
+done
+echo "ok - installed"
+m=vendor/modprobe.d/omamobile-r0s-camera.conf
+grep -q '^blacklist exynos2200_camtest' $m || fail "the bring-up register-poke module never autoloads"
+if grep -E '^blacklist (gs201_csis|imx374|s5k|phy_gs201|s2mpb02)' $m; then fail "no camera driver is blacklisted"; fi
+echo "ok - the camera drivers autoload, the test module doesn't"
+w=share/wireplumber/wireplumber.conf.d/50-omamobile-r0s-cameras.conf
+[[ $(grep -c 'api.libcamera.path' $w) == 4 ]] || fail "four cameras named"
+grep -q 'device.disabled = true' $w || fail "the raw CSIS video nodes stay out of PipeWire"
+echo "ok - WirePlumber: four named cameras, raw nodes hidden"
+grep -q 'SUBSYSTEM=="dma_heap".*GROUP="video".*TAG+="uaccess"' vendor/udev/rules.d/70-omamobile-r0s-dma-heap.rules || fail "DMA heaps for the session"
+echo "ok - DMA-BUF heaps reach the session"

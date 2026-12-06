@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# Galaxy S22 (r0s) cameras through libcamera's simple pipeline and software
+# ISP (device/r0s/CAMERAS.md): the camera modules' load order, DMA-BUF heap
+# access for the user session, and WirePlumber names for the four cameras.
+# The sensor helpers and tuning files are in Omamobile's libcamera (patch
+# 0058), from 0.7.2-4.24.
+pkgname=omamobile-r0s-camera
+pkgver=$(cat "${startdir:-.}/version")
+pkgrel=1
+pkgdesc="Galaxy S22 (r0s) cameras: module load order, DMA-BUF heap access, WirePlumber camera names"
+arch=(any)
+url="https://github.com/derekross/omamobile"
+license=(MIT)
+depends=('libcamera>=0.7.2-4.24' omamobile-device-r0s)
+optdepends=('pipewire-libcamera: the cameras in PipeWire (browsers, Snapshot, omacam)'
+            'libcamera-tools: cam and qcam')
+
+check() {
+  "$startdir/test/all"
+}
+
+package() {
+  "$startdir/install" "$pkgdir"
+}
