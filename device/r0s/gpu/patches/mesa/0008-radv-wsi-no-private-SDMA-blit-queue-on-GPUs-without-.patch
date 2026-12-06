@@ -1,0 +1,35 @@
+From 64b2cb25faec43baf94524fa70698932274b8a67 Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Fri, 4 Dec 2026 17:27:42 +0100
+Subject: [PATCH 08/11] radv: wsi: no private SDMA blit queue on GPUs without
+ SDMA
+
+The prime blit path created a transfer queue on every GFX9+ GPU. The
+Samsung Xclipse 920 has no SDMA, so the kernel rejected its IBs with
+-EINVAL (no entity for ip_type 2) and presentation to another device
+(simpledrm) failed. Fall back to the graphics-queue blit instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/amd/vulkan/radv_wsi.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/amd/vulkan/radv_wsi.c b/src/amd/vulkan/radv_wsi.c
+index a03c6fcb80f..c954216f27e 100644
+--- a/src/amd/vulkan/radv_wsi.c
++++ b/src/amd/vulkan/radv_wsi.c
+@@ -50,7 +50,10 @@ radv_wsi_get_prime_blit_queue(VkDevice _device)
+       return &device->private_sdma_queue->vk;
+    }
+ 
+-   if (pdev->info.gfx_level >= GFX9 && !RADV_DEBUG(instance, NO_DMA_BLIT)) {
++   /* Only with a copy engine: the Xclipse 920 has no SDMA, and a
++    * private transfer queue there submits IBs the kernel must reject. */
++   if (pdev->info.gfx_level >= GFX9 && pdev->info.ip[AMD_IP_SDMA].num_queues &&
++       !RADV_DEBUG(instance, NO_DMA_BLIT)) {
+ 
+       uint32_t queue_family_index = pdev->num_queues;
+       for (uint32_t i = 0; i < pdev->num_queues; i++) {
+-- 
+2.56.1
+

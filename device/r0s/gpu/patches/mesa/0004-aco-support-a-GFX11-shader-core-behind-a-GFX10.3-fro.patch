@@ -1,0 +1,364 @@
+From 21e9e1d12eac5df727e480bcc7ebd6623bed6d94 Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Fri, 4 Dec 2026 13:31:01 +0100
+Subject: [PATCH 04/11] aco: support a GFX11 shader core behind a GFX10.3 front
+ end
+
+The Samsung Xclipse 920 shader core decodes the GFX11 ISA, but the
+blocks around it are GFX10.3 and it lacks the RDNA3-only features. Add
+aco_compiler_options::gfx11_isa_on_gfx10_3 (with gfx_level GFX11), kept
+as Program::gfx10_3_frontend, and handle each measured difference:
+
+- no VOPD scheduling and no s_delay_alu (the first faults, the second
+  hangs divergent loops);
+- no v_permlane64_b32 (reads 0): wave64 bpermute uses the readlane
+  emulation, rotate by 32 avoids it;
+- EXP encodes VM/COMPR for the GFX10.3 SX, not ROW_EN;
+- s_sendmsg 3 is GS_DONE: never insert dealloc_vgprs;
+- MIMG: no partial NSA, up to 3 NSA dwords, one VGPR per address dword
+  (also for BVH intersections); NSA MIMG kept out of hard clauses, as
+  the vendor driver does;
+- FLAT_SCRATCH is initialised by the shader as on GFX10.3;
+- global/scratch immediate offsets are 12-bit signed;
+- swizzled buffer access does not set IDXEN;
+- LDS_PARAM_LOAD always waits for all VALU (wait_vdst 0).
+
+The fork this comes from used one option per difference; they are only
+ever set together, so this uses one opt-in option and leaves every
+other GPU unchanged.
+
+Derived from JimVulkan/radv-xclipse (MIT), Linux-only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/amd/compiler/aco_assembler.cpp                |  5 +++--
+ src/amd/compiler/aco_form_hard_clauses.cpp        |  5 ++++-
+ src/amd/compiler/aco_insert_NOPs.cpp              |  4 +++-
+ src/amd/compiler/aco_insert_waitcnt.cpp           |  7 ++++---
+ src/amd/compiler/aco_interface.cpp                |  4 ++--
+ src/amd/compiler/aco_ir.cpp                       | 11 +++++++----
+ src/amd/compiler/aco_ir.h                         | 15 +++++++++++++++
+ src/amd/compiler/aco_lower_to_hw_instr.cpp        | 10 ++++++----
+ src/amd/compiler/aco_scheduler_ilp.cpp            |  2 +-
+ src/amd/compiler/aco_shader_info.h                |  7 +++++++
+ .../instruction_selection/aco_isel_helpers.cpp    |  8 ++++++--
+ .../aco_select_nir_intrinsics.cpp                 | 14 ++++++++++----
+ 12 files changed, 68 insertions(+), 24 deletions(-)
+
+diff --git a/src/amd/compiler/aco_assembler.cpp b/src/amd/compiler/aco_assembler.cpp
+index b66fc28d992..c9c9fe1ec43 100644
+--- a/src/amd/compiler/aco_assembler.cpp
++++ b/src/amd/compiler/aco_assembler.cpp
+@@ -747,7 +747,8 @@ emit_mimg_instruction(asm_context& ctx, std::vector<uint32_t>& out, const Instru
+ 
+    uint32_t encoding = (0b111100 << 26);
+    if (ctx.gfx_level >= GFX11) { /* GFX11: rearranges most fields */
+-      assert(nsa_dwords <= 1);
++      /* The Xclipse 920 takes up to 3 NSA dwords, counted in bits [1:0]. */
++      assert(nsa_dwords <= (ctx.program->gfx10_3_frontend ? 3u : 1u));
+       encoding |= nsa_dwords;
+       encoding |= mimg.dim << 2;
+       encoding |= mimg.unrm ? 1 << 7 : 0;
+@@ -996,7 +997,7 @@ emit_exp_instruction(asm_context& ctx, std::vector<uint32_t>& out, const Instruc
+       encoding = (0b111110 << 26);
+    }
+ 
+-   if (ctx.gfx_level >= GFX11) {
++   if (ctx.gfx_level >= GFX11 && !ctx.program->gfx10_3_frontend) {
+       encoding |= exp.row_en ? 0b1 << 13 : 0;
+    } else {
+       encoding |= exp.valid_mask ? 0b1 << 12 : 0;
+diff --git a/src/amd/compiler/aco_form_hard_clauses.cpp b/src/amd/compiler/aco_form_hard_clauses.cpp
+index 39ae7fd2012..b5cbaec7b23 100644
+--- a/src/amd/compiler/aco_form_hard_clauses.cpp
++++ b/src/amd/compiler/aco_form_hard_clauses.cpp
+@@ -85,7 +85,10 @@ get_type(Program* program, aco_ptr<Instruction>& instr)
+          return clause_other;
+ 
+       if (instr->isVMEM() && !instr->operands.empty()) {
+-         if (program->gfx_level == GFX10 && instr->isMIMG() && get_mimg_nsa_dwords(instr.get()) > 0)
++         /* GFX10 errata; the Xclipse 920 vendor driver has the same workaround
++          * (NSA_AND_CLAUSE_CAN_HANG). */
++         if ((program->gfx_level == GFX10 || program->gfx10_3_frontend) && instr->isMIMG() &&
++             get_mimg_nsa_dwords(instr.get()) > 0)
+             return clause_other;
+          else
+             return clause_vmem;
+diff --git a/src/amd/compiler/aco_insert_NOPs.cpp b/src/amd/compiler/aco_insert_NOPs.cpp
+index c5d7c393eb6..d6d01cf7aa6 100644
+--- a/src/amd/compiler/aco_insert_NOPs.cpp
++++ b/src/amd/compiler/aco_insert_NOPs.cpp
+@@ -1252,7 +1252,8 @@ handle_lds_direct_valu_hazard(State& state, aco_ptr<Instruction>& instr)
+    /* LdsDirectVALUHazard
+     * Handle LDSDIR writing a VGPR after it's used by a VALU instruction.
+     */
+-   if (instr->ldsdir().wait_vdst == 0)
++   /* With gfx10_3_frontend, LDS_PARAM_LOAD always waits for every VALU (wait_vdst 0). */
++   if (instr->ldsdir().wait_vdst == 0 || state.program->gfx10_3_frontend)
+       return 0; /* early exit */
+ 
+    LdsDirectVALUHazardGlobalState global_state;
+@@ -1424,6 +1425,7 @@ handle_instruction_gfx11(State& state, NOP_ctx_gfx11& ctx, aco_ptr<Instruction>&
+ 
+    /* Due to a hazard, an s_nop is needed before "s_sendmsg sendmsg_dealloc_vgprs". */
+    if (instr->opcode == aco_opcode::s_sendmsg && instr->salu().imm == sendmsg_dealloc_vgprs &&
++       !state.program->gfx10_3_frontend &&
+        (new_instructions.empty() || new_instructions.back()->opcode != aco_opcode::s_nop)) {
+       bld.sopp(aco_opcode::s_nop, 0);
+    }
+diff --git a/src/amd/compiler/aco_insert_waitcnt.cpp b/src/amd/compiler/aco_insert_waitcnt.cpp
+index 24ca4763f77..65cb69aeb53 100644
+--- a/src/amd/compiler/aco_insert_waitcnt.cpp
++++ b/src/amd/compiler/aco_insert_waitcnt.cpp
+@@ -617,8 +617,8 @@ kill(wait_imm& imm, depctr_wait& depctr, Instruction* instr, wait_ctx& ctx,
+    check_instr(ctx, imm, instr);
+ 
+    /* Only inserted by this pass, and outside loops. */
+-   assert(ctx.gfx_level < GFX11 || instr->opcode != aco_opcode::s_sendmsg ||
+-          instr->salu().imm != sendmsg_dealloc_vgprs);
++   assert(ctx.gfx_level < GFX11 || ctx.program->gfx10_3_frontend ||
++          instr->opcode != aco_opcode::s_sendmsg || instr->salu().imm != sendmsg_dealloc_vgprs);
+ 
+    if (instr->opcode == aco_opcode::ds_ordered_count &&
+        ((instr->ds().offset1 | (instr->ds().offset0 >> 8)) & 0x1)) {
+@@ -946,7 +946,8 @@ emit_depctr(wait_ctx& ctx, std::vector<aco_ptr<Instruction>>& instructions, depc
+ void
+ deallocate_vgprs(wait_ctx& ctx, std::vector<aco_ptr<Instruction>>& instructions)
+ {
+-   if (ctx.gfx_level < GFX11)
++   /* With a GFX10.3 message bus, s_sendmsg 3 is GS_DONE. */
++   if (ctx.gfx_level < GFX11 || ctx.program->gfx10_3_frontend)
+       return;
+ 
+    /* New waves are likely not vgpr limited. */
+diff --git a/src/amd/compiler/aco_interface.cpp b/src/amd/compiler/aco_interface.cpp
+index e6dae47bacd..a745cee968e 100644
+--- a/src/amd/compiler/aco_interface.cpp
++++ b/src/amd/compiler/aco_interface.cpp
+@@ -165,13 +165,13 @@ aco_postprocess_shader(const struct aco_compiler_options* options,
+ 
+    insert_waitcnt(program.get());
+    insert_NOPs(program.get());
+-   if (program->gfx_level >= GFX11)
++   if (program->gfx_level >= GFX11 && !program->gfx10_3_frontend)
+       insert_delay_alu(program.get());
+ 
+    if (program->gfx_level >= GFX10)
+       form_hard_clauses(program.get());
+ 
+-   if (program->gfx_level >= GFX11)
++   if (program->gfx_level >= GFX11 && !program->gfx10_3_frontend)
+       combine_delay_alu(program.get());
+ 
+    if (program->collect_statistics || (debug_flags & DEBUG_PERF_INFO))
+diff --git a/src/amd/compiler/aco_ir.cpp b/src/amd/compiler/aco_ir.cpp
+index 8da5785d8d5..8a3d039b9de 100644
+--- a/src/amd/compiler/aco_ir.cpp
++++ b/src/amd/compiler/aco_ir.cpp
+@@ -70,6 +70,8 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
+    program->config = config;
+    program->info = *info;
+    program->gfx_level = options->gfx_level;
++   assert(!options->gfx11_isa_on_gfx10_3 || options->gfx_level == GFX11);
++   program->gfx10_3_frontend = options->gfx11_isa_on_gfx10_3;
+    program->wave_size = info->wave_size;
+    program->lane_mask = program->wave_size == 32 ? s1 : s2;
+    program->preserve_s2 = info->vs.preserve_s2;
+@@ -127,7 +129,7 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
+    if (program->gfx_level >= GFX12) {
+       program->dev.scratch_global_offset_min = -8388608;
+       program->dev.scratch_global_offset_max = 8388607;
+-   } else if (program->gfx_level >= GFX11) {
++   } else if (program->gfx_level >= GFX11 && !program->gfx10_3_frontend) {
+       program->dev.scratch_global_offset_min = -4096;
+       program->dev.scratch_global_offset_max = 4095;
+    } else if (program->gfx_level >= GFX10 || program->gfx_level == GFX8) {
+@@ -195,9 +197,10 @@ is_wait_export_ready(amd_gfx_level gfx_level, const Instruction* instr)
+ }
+ 
+ static bool
+-is_done_sendmsg(amd_gfx_level gfx_level, const Instruction* instr)
++is_done_sendmsg(const Program* program, const Instruction* instr)
+ {
+-   if (gfx_level <= GFX10_3 && instr->opcode == aco_opcode::s_sendmsg)
++   if ((program->gfx_level <= GFX10_3 || program->gfx10_3_frontend) &&
++       instr->opcode == aco_opcode::s_sendmsg)
+       return (instr->salu().imm & sendmsg_id_mask) == sendmsg_gs_done;
+    return false;
+ }
+@@ -250,7 +253,7 @@ is_atomic_or_control_instr(Program* program, const Instruction* instr, memory_sy
+          return cls & ~storage_shared;
+    }
+    if (is_release) {
+-      if (is_done_sendmsg(program->gfx_level, instr) ||
++      if (is_done_sendmsg(program, instr) ||
+           is_pos_prim_export(program->gfx_level, instr))
+          return cls & ~storage_shared;
+ 
+diff --git a/src/amd/compiler/aco_ir.h b/src/amd/compiler/aco_ir.h
+index ad4f5f40ee0..78eb72bdc52 100644
+--- a/src/amd/compiler/aco_ir.h
++++ b/src/amd/compiler/aco_ir.h
+@@ -2343,6 +2343,21 @@ public:
+    bool has_smem_buffer_or_global_loads = false;
+    bool has_pops_overlapped_waves_wait = false;
+    bool has_color_exports = false;
++   /* Samsung Xclipse 920 (aco_compiler_options::gfx11_isa_on_gfx10_3): GFX11 ISA on an RDNA2 core
++    * with a GFX10.3 front end. Measured differences from GFX11 (from radv-xclipse):
++    * - no dual-issue VALU (VOPD faults) and no s_delay_alu (hangs divergent loops);
++    * - v_permlane64_b32 reads 0, so wave64 cross-half permutes use readlane emulation;
++    * - EXP is consumed by a GFX10.3 SX: encode VM/COMPR, not ROW_EN;
++    * - the message bus is GFX10.3: s_sendmsg 3 is GS_DONE, never dealloc_vgprs;
++    * - the MIMG address decoder has no GFX11 partial NSA and takes up to 3 NSA dwords, one VGPR
++    *   per address dword;
++    * - FLAT_SCRATCH must be set up by the shader as on GFX10.3 (the CP never sets it);
++    * - global/scratch immediate offsets are 12-bit signed, as on RDNA2;
++    * - swizzled buffer access must not set IDXEN (the lane is not added);
++    * - LDS_PARAM_LOAD must wait for every outstanding VALU (wait_vdst 0);
++    * - MIMG with NSA is kept out of hard clauses (vendor errata NSA_AND_CLAUSE_CAN_HANG).
++    */
++   bool gfx10_3_frontend = false;
+    bool is_prolog = false;
+    bool is_epilog = false;
+ 
+diff --git a/src/amd/compiler/aco_lower_to_hw_instr.cpp b/src/amd/compiler/aco_lower_to_hw_instr.cpp
+index ac9d3f1c17b..7bff5aaa25d 100644
+--- a/src/amd/compiler/aco_lower_to_hw_instr.cpp
++++ b/src/amd/compiler/aco_lower_to_hw_instr.cpp
+@@ -2204,9 +2204,10 @@ lower_image_sample(lower_context* ctx, aco_ptr<Instruction>& instr)
+    unsigned vaddr_size = linear_vgpr.size();
+    unsigned non_mask_operands = instr->operands.size() - (2 * disable_wqm);
+    unsigned num_copied_vgprs = non_mask_operands - 4;
+-   nsa_size = num_copied_vgprs > 0 && (ctx->program->gfx_level >= GFX11 || vaddr_size <= nsa_size)
+-                 ? nsa_size
+-                 : 0;
++   /* GFX11 allows a partial NSA (the last NSA register continues contiguously); a GFX10.3 front
++    * end does not, so NSA is all-or-nothing there. */
++   const bool partial_nsa = ctx->program->gfx_level >= GFX11 && !ctx->program->gfx10_3_frontend;
++   nsa_size = num_copied_vgprs > 0 && (partial_nsa || vaddr_size <= nsa_size) ? nsa_size : 0;
+ 
+    Operand vaddr[16];
+    unsigned num_vaddr = 0;
+@@ -2752,7 +2753,8 @@ lower_to_hw_instr(Program* program)
+                break;
+             }
+             case aco_opcode::p_init_scratch: {
+-               assert(program->gfx_level >= GFX8 && program->gfx_level <= GFX10_3);
++               assert(program->gfx_level >= GFX8 &&
++                      (program->gfx_level <= GFX10_3 || program->gfx10_3_frontend));
+                if (!program->config->scratch_bytes_per_wave && !program->has_call)
+                   break;
+ 
+diff --git a/src/amd/compiler/aco_scheduler_ilp.cpp b/src/amd/compiler/aco_scheduler_ilp.cpp
+index e94fcd37646..02045d4a174 100644
+--- a/src/amd/compiler/aco_scheduler_ilp.cpp
++++ b/src/amd/compiler/aco_scheduler_ilp.cpp
+@@ -1100,7 +1100,7 @@ schedule_ilp(Program* program)
+ void
+ schedule_vopd(Program* program)
+ {
+-   if (program->gfx_level < GFX11 || program->wave_size != 32)
++   if (program->gfx_level < GFX11 || program->gfx10_3_frontend || program->wave_size != 32)
+       return;
+ 
+    SchedILPContext ctx = {program};
+diff --git a/src/amd/compiler/aco_shader_info.h b/src/amd/compiler/aco_shader_info.h
+index d93de937ad1..da4dc0525f6 100644
+--- a/src/amd/compiler/aco_shader_info.h
++++ b/src/amd/compiler/aco_shader_info.h
+@@ -159,6 +159,13 @@ struct aco_compiler_options {
+    bool is_opengl;
+    enum radeon_family family;
+    enum amd_gfx_level gfx_level;
++   /* Samsung Xclipse 920: emit the GFX11 ISA (gfx_level must be GFX11) for an RDNA2 shader core
++    * that decodes GFX11 instructions behind a GFX10.3 front end. It has none of the RDNA3-only
++    * features (VOPD, s_delay_alu, v_permlane64), and the export bus, message bus, MIMG address
++    * decoder, scratch setup and immediate offsets behave as on GFX10.3. See
++    * Program::gfx10_3_frontend for each difference.
++    */
++   bool gfx11_isa_on_gfx10_3;
+    uint32_t address32_hi;
+ };
+ 
+diff --git a/src/amd/compiler/instruction_selection/aco_isel_helpers.cpp b/src/amd/compiler/instruction_selection/aco_isel_helpers.cpp
+index 5f02f315f31..2dedb1ebc89 100644
+--- a/src/amd/compiler/instruction_selection/aco_isel_helpers.cpp
++++ b/src/amd/compiler/instruction_selection/aco_isel_helpers.cpp
+@@ -547,7 +547,10 @@ emit_mimg(Builder& bld, aco_opcode op, std::vector<Temp> dsts, Temp rsrc, Operan
+    size_t nsa_size = bld.program->dev.max_nsa_vgprs;
+    if (!is_vsample && bld.program->gfx_level >= GFX12)
+       nsa_size++; /* VIMAGE can encode one more VADDR */
+-   nsa_size = bld.program->gfx_level >= GFX11 || coords.size() <= nsa_size ? nsa_size : 0;
++   /* No GFX11 partial NSA behind a GFX10.3 front end: an address that does not fit the NSA slots
++    * goes into one contiguous vector, as on GFX10.3. */
++   const bool partial_nsa = bld.program->gfx_level >= GFX11 && !bld.program->gfx10_3_frontend;
++   nsa_size = partial_nsa || coords.size() <= nsa_size ? nsa_size : 0;
+ 
+    const bool strict_wqm = coords[0].regClass().is_linear_vgpr();
+    if (strict_wqm)
+@@ -802,7 +805,8 @@ add_startpgm(struct isel_context* ctx, bool is_callee)
+             ctx->program->private_segment_buffers.push_back(get_arg(ctx, ctx->args->ring_offsets));
+ 
+          ctx->program->scratch_offsets.push_back(get_arg(ctx, ctx->args->scratch_offset));
+-      } else if (ctx->program->gfx_level <= GFX10_3 && ctx->program->stage != raytracing_cs) {
++      } else if ((ctx->program->gfx_level <= GFX10_3 || ctx->program->gfx10_3_frontend) &&
++                 ctx->program->stage != raytracing_cs) {
+          /* Manually initialize scratch. For RT stages scratch initialization is done in the prolog.
+           */
+          Operand scratch_addr = ctx->args->ring_offsets.used
+diff --git a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+index 72f3e6c622e..84ffc0a0c04 100644
+--- a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+@@ -89,6 +89,10 @@ emit_bpermute(isel_context* ctx, Builder& bld, Temp index, Temp data)
+       /* wave32 or GFX8-9, GFX12+: bpermute works normally */
+       Temp index_x4 = bld.vop2(aco_opcode::v_lshlrev_b32, bld.def(v1), Operand::c32(2u), index);
+       return bld.ds(aco_opcode::ds_bpermute_b32, bld.def(v1), index_x4, data);
++   } else if (ctx->program->gfx10_3_frontend) {
++      /* No v_permlane64_b32 and no shared VGPRs: one readlane per lane. */
++      return bld.pseudo(aco_opcode::p_bpermute_readlane, bld.def(v1), bld.def(bld.lm),
++                        bld.def(bld.lm, vcc), index, data);
+    } else if (ctx->options->gfx_level >= GFX11 || can_use_shared_vgprs(ctx)) {
+       /* GFX10-11.5 wave64 mode: emulate full-wave bpermute */
+       Temp index_is_lo =
+@@ -1629,7 +1633,9 @@ visit_bvh64_intersect_ray_amd(isel_context* ctx, nir_intrinsic_instr* instr)
+    for (Temp tmp : args) {
+       for (unsigned i = 0; i < tmp.size(); i++) {
+          scalar_args.push_back(Operand(emit_extract_vector(ctx, tmp, i, v1)));
+-         if (bld.program->gfx_level >= GFX11 || bld.program->gfx_level < GFX10_3)
++         /* A GFX10.3 front end reads NSA operands one VGPR per address dword. */
++         if ((bld.program->gfx_level >= GFX11 && !bld.program->gfx10_3_frontend) ||
++             bld.program->gfx_level < GFX10_3)
+             scalar_args.back().setVectorAligned(true);
+       }
+       /* GFX10: cannot use NSA and must treat all Operands as one large vector. */
+@@ -2780,7 +2786,7 @@ visit_load_buffer(isel_context* ctx, nir_intrinsic_instr* intrin)
+    /* Swizzled buffer addressing seems to be broken on GFX11 without the idxen bit. */
+    bool swizzled = nir_intrinsic_access(intrin) & ACCESS_IS_SWIZZLED_AMD;
+    bool idxen =
+-      (swizzled && ctx->program->gfx_level >= GFX11) ||
++      (swizzled && ctx->program->gfx_level >= GFX11 && !ctx->program->gfx10_3_frontend) ||
+       /* GFX9 uses IDXEN to select bounds checking behavior */
+       (ctx->program->gfx_level == GFX9 && nir_intrinsic_access(intrin) & ACCESS_USES_FORMAT_AMD) ||
+       !nir_src_is_const(intrin->src[3]) || nir_src_as_uint(intrin->src[3]);
+@@ -2872,7 +2878,7 @@ visit_store_buffer(isel_context* ctx, nir_intrinsic_instr* intrin)
+    /* Swizzled buffer addressing seems to be broken on GFX11 without the idxen bit. */
+    bool swizzled = nir_intrinsic_access(intrin) & ACCESS_IS_SWIZZLED_AMD;
+    bool idxen =
+-      (swizzled && ctx->program->gfx_level >= GFX11) ||
++      (swizzled && ctx->program->gfx_level >= GFX11 && !ctx->program->gfx10_3_frontend) ||
+       /* GFX9 uses IDXEN to select bounds checking behavior */
+       (ctx->program->gfx_level == GFX9 && nir_intrinsic_access(intrin) & ACCESS_USES_FORMAT_AMD) ||
+       !nir_src_is_const(intrin->src[4]) || nir_src_as_uint(intrin->src[4]);
+@@ -3656,7 +3662,7 @@ emit_rotate_by_constant(isel_context* ctx, Temp& dst, Temp src, unsigned cluster
+       dst = bld.ds(aco_opcode::ds_swizzle_b32, bld.def(v1), src, ctrl);
+    } else if (cluster_size == 64) {
+       bool has_wf_dpp = ctx->program->gfx_level >= GFX8 && ctx->program->gfx_level < GFX10;
+-      if (delta == 32 && ctx->program->gfx_level >= GFX11) {
++      if (delta == 32 && ctx->program->gfx_level >= GFX11 && !ctx->program->gfx10_3_frontend) {
+          dst = bld.vop1(aco_opcode::v_permlane64_b32, bld.def(rc), src);
+       } else if (delta == 32 && can_use_shared_vgprs(ctx)) {
+          enable_shared_vgprs(ctx);
+-- 
+2.56.1
+

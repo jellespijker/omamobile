@@ -1,0 +1,69 @@
+From 06fd32dc8a194db57ed70202c240be0ab52d7913 Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Fri, 4 Dec 2026 18:13:22 +0100
+Subject: [PATCH 10/11] radeonsi: add MESA_XCLIPSE_VGT_FLUSH for Xclipse 920
+ bring-up
+
+On the Xclipse 920 the RADV fork found that back-to-back NGG culling
+draws in one command buffer race and hang unless a VGT_FLUSH separates
+them. radeonsi turns NGG culling off on this chip, but a compositor
+issues many non-culling draws per IB, unlike the single-draw tests that
+pass. MESA_XCLIPSE_VGT_FLUSH=1 emits VGT_FLUSH with VS and PS partial
+flushes before every draw, to test that on the hardware. Off by
+default; only read on the 920.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/radeonsi/si_pipe.c         | 6 +++++-
+ src/gallium/drivers/radeonsi/si_pipe.h         | 2 ++
+ src/gallium/drivers/radeonsi/si_state_draw.cpp | 3 +++
+ 3 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/radeonsi/si_pipe.c b/src/gallium/drivers/radeonsi/si_pipe.c
+index bad0b826fa2..fa92a48152b 100644
+--- a/src/gallium/drivers/radeonsi/si_pipe.c
++++ b/src/gallium/drivers/radeonsi/si_pipe.c
+@@ -233,8 +233,12 @@ static struct pipe_screen *radeonsi_screen_create_impl(struct radeon_winsys *ws,
+ 
+    /* Samsung Xclipse 920: its texture unit does MSAA the GFX11 way (no FMASK), back-to-back NGG
+     * culling draws hang, and DCC is not brought up yet. */
+-   if (sscreen->info.gfx11_shader_core)
++   if (sscreen->info.gfx11_shader_core) {
+       sscreen->debug_flags |= DBG(NO_FMASK) | DBG(NO_NGG_CULLING) | DBG(NO_DCC);
++      /* Bring-up switch: the RADV fork found that back-to-back NGG culling draws race on this
++       * chip without a VGT_FLUSH between them. This tests whether other draws do too. */
++      sscreen->xclipse_vgt_flush = debug_get_bool_option("MESA_XCLIPSE_VGT_FLUSH", false);
++   }
+ 
+    if ((sscreen->debug_flags & DBG(TMZ)) &&
+        !sscreen->info.has_tmz_support) {
+diff --git a/src/gallium/drivers/radeonsi/si_pipe.h b/src/gallium/drivers/radeonsi/si_pipe.h
+index e46e6e59c15..29dc9fda0f0 100644
+--- a/src/gallium/drivers/radeonsi/si_pipe.h
++++ b/src/gallium/drivers/radeonsi/si_pipe.h
+@@ -495,6 +495,8 @@ struct si_screen {
+    bool allow_dcc_msaa_clear_to_reg_for_bpp[5]; /* indexed by log2(Bpp) */
+    bool always_allow_dcc_stores;
+    bool use_aco;
++   /* Samsung Xclipse 920 bring-up: MESA_XCLIPSE_VGT_FLUSH=1 flushes the VGT before every draw. */
++   bool xclipse_vgt_flush;
+ 
+    /* Force a single shader to use ACO, debug usage. */
+    blake3_hash *use_aco_shader_blakes;
+diff --git a/src/gallium/drivers/radeonsi/si_state_draw.cpp b/src/gallium/drivers/radeonsi/si_state_draw.cpp
+index 991b1ba4038..034d37569e0 100644
+--- a/src/gallium/drivers/radeonsi/si_state_draw.cpp
++++ b/src/gallium/drivers/radeonsi/si_state_draw.cpp
+@@ -2357,6 +2357,9 @@ static void si_draw(struct pipe_context *ctx,
+     */
+    struct si_context *sctx = (struct si_context *)ctx;
+ 
++   if (unlikely(sctx->screen->xclipse_vgt_flush))
++      si_set_barrier_flags(sctx, AC_BARRIER_VGT_FLUSH | AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS);
++
+    si_check_dirty_buffers_textures(sctx);
+ 
+    if (GFX_VERSION < GFX11)
+-- 
+2.56.1
+

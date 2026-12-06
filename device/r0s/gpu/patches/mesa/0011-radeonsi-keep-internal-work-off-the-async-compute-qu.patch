@@ -1,0 +1,47 @@
+From c383b39b5e628ca68602503afd7f782c89802d89 Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Fri, 4 Dec 2026 18:33:52 +0100
+Subject: [PATCH 11/11] radeonsi: keep internal work off the async compute
+ queues on the Xclipse 920
+
+Hyprland hung the Xclipse 920 within seconds while glstage-style
+workloads passed. The first timeout was on an async compute ring
+(comp_1.0.3), with the GFX ring hung behind it (SPI and PA busy). The
+hanging call was a colour clear with a new DEPTH24_STENCIL8 buffer
+bound; creating that buffer makes radeonsi initialise its 240 KB HTILE
+with a compute-shader clear in the compute_resource_init aux context,
+which runs on an async compute queue. Small CMASK clears and shader
+uploads use CP DMA there and work.
+
+Compute dispatches on the kernel's compute queues are not verified on
+this chip yet (the kernel maps them differently from mainline). Until
+they are, set DBG(NO_COMPUTE) on the 920 so these aux contexts use the
+GFX queue. MESA_XCLIPSE_ASYNC_COMPUTE=1 restores the compute queues for
+testing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/radeonsi/si_pipe.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/gallium/drivers/radeonsi/si_pipe.c b/src/gallium/drivers/radeonsi/si_pipe.c
+index fa92a48152b..b9f318dd854 100644
+--- a/src/gallium/drivers/radeonsi/si_pipe.c
++++ b/src/gallium/drivers/radeonsi/si_pipe.c
+@@ -238,6 +238,13 @@ static struct pipe_screen *radeonsi_screen_create_impl(struct radeon_winsys *ws,
+       /* Bring-up switch: the RADV fork found that back-to-back NGG culling draws race on this
+        * chip without a VGT_FLUSH between them. This tests whether other draws do too. */
+       sscreen->xclipse_vgt_flush = debug_get_bool_option("MESA_XCLIPSE_VGT_FLUSH", false);
++      /* Keep radeonsi's own work (shader uploads, metadata and buffer clears, async compute) on
++       * the GFX queue. The first Hyprland hang on the 920 timed out on an async compute ring
++       * while it initialised a depth-stencil buffer's HTILE with a compute shader, and the GFX
++       * ring hung behind it. MESA_XCLIPSE_ASYNC_COMPUTE=1 uses the compute queues again.
++       */
++      if (!debug_get_bool_option("MESA_XCLIPSE_ASYNC_COMPUTE", false))
++         sscreen->debug_flags |= DBG(NO_COMPUTE);
+    }
+ 
+    if ((sscreen->debug_flags & DBG(TMZ)) &&
+-- 
+2.56.1
+

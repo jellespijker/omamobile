@@ -1,0 +1,529 @@
+From c191f2e31a3cfb72ea1e9c62a2b37026bdf04195 Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Fri, 4 Dec 2026 13:40:33 +0100
+Subject: [PATCH 05/11] radv: support the Samsung Xclipse 920
+
+Bring up RADV on the Xclipse 920 (radeon_info::gfx11_shader_core):
+
+Shader core and descriptors:
+- compile with ACO for GFX11 with gfx11_isa_on_gfx10_3;
+- build buffer, ring and vertex descriptors with desc_gfx_level, and
+  set the ring swizzle-enable bit where the buffer unit reads it
+  (GFX11 value 2), or the GS copy shader reads zeros;
+- pixel shader exports use the GFX11 conventions;
+- always run in CU mode: image loads return zeros in WGP mode;
+- count occlusion the GFX11 way and do not force the 32_R downconvert
+  without colour outputs.
+
+Memory: the chip has no VRAM. Its kernel reports 0 bytes of VRAM and no
+APU flag, so expose the GTT heap as the DEVICE_LOCAL heap with a
+device-local, never-mapped type, place internal VRAM requests in GTT and
+map shader arenas write-combined (the instruction fetch does not see
+code written through a cached mapping).
+
+Features not brought up, or broken on this chip, are turned off:
+FMASK (the texture unit does MSAA the GFX11 way), CMASK fast clears,
+DCC, 8x MSAA, NGG culling, mesh and task shaders, and ray tracing. The
+texture unit has no BC4-BC7 decoder: hide RGTC and BPTC and emulate
+ETC2 so that a compressed format family remains (BC1-BC3 are native).
+
+Derived from JimVulkan/radv-xclipse (MIT), Linux-only: its Android
+glue, profilers, BC4-BC7 emulation, per-app tuning and workarounds for
+the vendor kernel are not carried.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../vulkan/nir/radv_nir_lower_descriptors.c   |  4 +-
+ src/amd/vulkan/radv_buffer_view.c             |  2 +-
+ src/amd/vulkan/radv_cmd_buffer.c              | 15 +++--
+ src/amd/vulkan/radv_descriptors.h             |  2 +-
+ src/amd/vulkan/radv_formats.c                 | 11 +++-
+ src/amd/vulkan/radv_image.c                   |  5 ++
+ src/amd/vulkan/radv_physical_device.c         | 64 ++++++++++++++++---
+ src/amd/vulkan/radv_pipeline_graphics.c       |  2 +-
+ src/amd/vulkan/radv_query.c                   |  3 +-
+ src/amd/vulkan/radv_queue.c                   |  9 ++-
+ src/amd/vulkan/radv_shader.c                  | 23 +++++--
+ src/amd/vulkan/tools/radv_debug_hang.c        |  2 +-
+ src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c |  7 ++
+ 13 files changed, 120 insertions(+), 29 deletions(-)
+
+diff --git a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
+index 33c827e33da..8283caaed3e 100644
+--- a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
++++ b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
+@@ -16,6 +16,7 @@
+ 
+ typedef struct {
+    enum amd_gfx_level gfx_level;
++   enum amd_gfx_level desc_gfx_level;
+    uint32_t address32_hi;
+    uint32_t sampled_image_desc_size;
+    uint32_t combined_image_sampler_desc_size;
+@@ -182,7 +183,7 @@ load_inline_buffer_descriptor(nir_builder *b, lower_descriptors_state *state, ni
+ {
+    uint32_t desc[4];
+ 
+-   ac_build_raw_buffer_descriptor(state->gfx_level, state->has_desc_resource_level, (uint64_t)state->address32_hi << 32,
++   ac_build_raw_buffer_descriptor(state->desc_gfx_level, state->has_desc_resource_level, (uint64_t)state->address32_hi << 32,
+                                   0xffffffff, desc);
+ 
+    return nir_vec4(b, rsrc, nir_imm_int(b, desc[1]), nir_imm_int(b, desc[2]), nir_imm_int(b, desc[3]));
+@@ -875,6 +876,7 @@ radv_nir_lower_descriptors(nir_shader *shader, const struct radv_compiler_info *
+ 
+    lower_descriptors_state state = {
+       .gfx_level = compiler_info->ac->gfx_level,
++      .desc_gfx_level = compiler_info->ac->desc_gfx_level,
+       .address32_hi = compiler_info->hw.address32_hi,
+       .sampled_image_desc_size = compiler_info->sampled_image_desc_size,
+       .combined_image_sampler_desc_size = compiler_info->combined_image_sampler_desc_size,
+diff --git a/src/amd/vulkan/radv_buffer_view.c b/src/amd/vulkan/radv_buffer_view.c
+index 7042d1c7f19..af1f554a698 100644
+--- a/src/amd/vulkan/radv_buffer_view.c
++++ b/src/amd/vulkan/radv_buffer_view.c
+@@ -65,7 +65,7 @@ radv_make_texel_buffer_descriptor(struct radv_device *device, uint64_t va, VkFor
+       .has_desc_resource_level = pdev->info.compiler_info.has_desc_resource_level,
+    };
+ 
+-   ac_build_buffer_descriptor(pdev->info.gfx_level, &ac_state, state);
++   ac_build_buffer_descriptor(pdev->info.desc_gfx_level, &ac_state, state);
+    if (pdev->info.gfx_level >= GFX13) {
+       ac_set_buf_desc_word4(pdev->info.gfx_level, &ac_state, state + 4);
+ 
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index ed8d64b3f17..4d0b03d50dd 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -3295,7 +3295,7 @@ radv_emit_rbplus_state(struct radv_cmd_buffer *cmd_buffer)
+    /* If there are no color outputs, the first color export is always enabled as 32_R, so also set
+     * this to enable RB+.
+     */
+-   if (!sx_ps_downconvert)
++   if (!sx_ps_downconvert && !pdev->info.gfx11_shader_core)
+       sx_ps_downconvert = V_028754_SX_RT_EXPORT_32_R;
+ 
+    /* Do not set the DISABLE bits for the unused attachments, as that
+@@ -6390,13 +6390,15 @@ radv_emit_occlusion_query_state(struct radv_cmd_buffer *cmd_buffer)
+    const enum amd_gfx_level gfx_level = pdev->info.gfx_level;
+    const bool enable_occlusion_queries =
+       cmd_buffer->state.active_occlusion_queries || cmd_buffer->state.inherited_occlusion_queries;
++   /* The Samsung Xclipse 920 DB counts occlusion the GFX11 way. */
++   const bool gfx11_occlusion = gfx_level >= GFX11 || pdev->info.gfx11_shader_core;
+    uint32_t db_count_control;
+ 
+    if (!enable_occlusion_queries) {
+-      db_count_control = S_028004_ZPASS_INCREMENT_DISABLE(gfx_level < GFX11);
++      db_count_control = S_028004_ZPASS_INCREMENT_DISABLE(!gfx11_occlusion);
+    } else {
+       const bool disable_conservative_zpass_counts =
+-         gfx_level >= GFX11 ||
++         gfx11_occlusion ||
+          (gfx_level >= GFX10 && (cmd_buffer->state.perfect_occlusion_queries_enabled ||
+                                  cmd_buffer->state.inherited_query_control_flags & VK_QUERY_CONTROL_PRECISE_BIT));
+ 
+@@ -7533,7 +7535,7 @@ radv_flush_streamout_descriptors(struct radv_cmd_buffer *cmd_buffer)
+          }
+       }
+ 
+-      ac_build_raw_buffer_descriptor(pdev->info.gfx_level, pdev->info.compiler_info.has_desc_resource_level, va, size,
++      ac_build_raw_buffer_descriptor(pdev->info.desc_gfx_level, pdev->info.compiler_info.has_desc_resource_level, va, size,
+                                      desc);
+    }
+ 
+@@ -8812,7 +8814,7 @@ radv_bind_descriptor_sets(struct radv_cmd_buffer *cmd_buffer, const VkBindDescri
+             uint64_t va = range->va + pBindDescriptorSetsInfo->pDynamicOffsets[dyn_idx];
+             const uint32_t size = no_dynamic_bounds ? 0xffffffffu : range->size;
+ 
+-            ac_build_raw_buffer_descriptor(pdev->info.gfx_level, pdev->info.compiler_info.has_desc_resource_level, va,
++            ac_build_raw_buffer_descriptor(pdev->info.desc_gfx_level, pdev->info.compiler_info.has_desc_resource_level, va,
+                                            size, dst);
+          }
+ 
+@@ -10121,7 +10123,8 @@ radv_CmdSetVertexInputEXT(VkCommandBuffer commandBuffer, uint32_t vertexBindingD
+ 
+    enum amd_gfx_level chip = pdev->info.gfx_level;
+    bool alpha_adjust = pdev->info.compiler_info.has_vtx_format_alpha_adjust_bug;
+-   const struct ac_vtx_format_info *vtx_info_table = ac_get_vtx_format_info_table(chip, alpha_adjust);
++   const struct ac_vtx_format_info *vtx_info_table =
++      ac_get_vtx_format_info_table(pdev->info.desc_gfx_level, alpha_adjust);
+ 
+    for (unsigned i = 0; i < vertexAttributeDescriptionCount; i++) {
+       const VkVertexInputAttributeDescription2EXT *attrib = &pVertexAttributeDescriptions[i];
+diff --git a/src/amd/vulkan/radv_descriptors.h b/src/amd/vulkan/radv_descriptors.h
+index 3ef9a87de27..95d9030cc1c 100644
+--- a/src/amd/vulkan/radv_descriptors.h
++++ b/src/amd/vulkan/radv_descriptors.h
+@@ -64,7 +64,7 @@ radv_write_buffer_descriptor(struct radv_device *device, VkDescriptorType descri
+     * we return from vkGetBufferMemoryRequirements) and this allows the shader compiler to create
+     * more efficient 8/16-bit buffer accesses.
+     */
+-   ac_build_raw_buffer_descriptor(pdev->info.gfx_level, pdev->info.compiler_info.has_desc_resource_level, va,
++   ac_build_raw_buffer_descriptor(pdev->info.desc_gfx_level, pdev->info.compiler_info.has_desc_resource_level, va,
+                                   align(range, 4), dst);
+ }
+ 
+diff --git a/src/amd/vulkan/radv_formats.c b/src/amd/vulkan/radv_formats.c
+index 6ac57020122..4e76ac8afb4 100644
+--- a/src/amd/vulkan/radv_formats.c
++++ b/src/amd/vulkan/radv_formats.c
+@@ -292,8 +292,12 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
+    VkFormatFeatureFlags2 linear = 0, tiled = 0, buffer = 0;
+    const struct util_format_description *desc = radv_format_description(format);
+    bool scaled = false;
+-   /* TODO: implement some software emulation of SUBSAMPLED formats. */
+-   if (desc->format == PIPE_FORMAT_NONE || desc->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED) {
++   /* TODO: implement some software emulation of SUBSAMPLED formats.
++    * The Samsung Xclipse 920 texture unit decodes BC1-BC3 but not BC4-BC7 (RGTC, BPTC).
++    */
++   if (desc->format == PIPE_FORMAT_NONE || desc->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED ||
++       (pdev->info.gfx11_shader_core &&
++        (desc->layout == UTIL_FORMAT_LAYOUT_RGTC || desc->layout == UTIL_FORMAT_LAYOUT_BPTC))) {
+       out_properties->linearTilingFeatures = linear;
+       out_properties->optimalTilingFeatures = tiled;
+       out_properties->bufferFeatures = buffer;
+@@ -1009,6 +1013,9 @@ radv_get_image_format_properties(struct radv_physical_device *pdev, const VkPhys
+         (image_flags & VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)) &&
+        !(image_usage & VK_IMAGE_USAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR)) {
+       sampleCounts |= VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT;
++      /* Samsung Xclipse 920: 8x MSAA resolves garbage. */
++      if (pdev->info.gfx11_shader_core)
++         sampleCounts &= ~VK_SAMPLE_COUNT_8_BIT;
+    }
+ 
+    if (tiling == VK_IMAGE_TILING_LINEAR && vk_format_is_96bit(format)) {
+diff --git a/src/amd/vulkan/radv_image.c b/src/amd/vulkan/radv_image.c
+index 18c1b86d415..816ef547759 100644
+--- a/src/amd/vulkan/radv_image.c
++++ b/src/amd/vulkan/radv_image.c
+@@ -837,6 +837,11 @@ static void
+ radv_image_alloc_single_sample_cmask(const struct radv_device *device, const struct radv_image *image,
+                                      struct radeon_surf *surf)
+ {
++   /* Samsung Xclipse 920: no CMASK fast clears. Its CB and texture unit follow GFX11 conventions
++    * and fast-cleared targets sample black. */
++   if (radv_device_physical(device)->info.gfx11_shader_core)
++      return;
++
+    if (!surf->cmask_size || surf->cmask_offset || surf->bpe > 8 || image->vk.mip_levels > 1 ||
+        image->vk.extent.depth > 1 || radv_image_has_dcc(image) || !radv_image_use_fast_clear_for_image_early(image) ||
+        !image->exclusive || (image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR) ||
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index da02e66a1b3..8cd5bc82b19 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -71,6 +71,11 @@ radv_taskmesh_enabled(const struct radv_physical_device *pdev)
+    if (RADV_DEBUG(instance, NO_MESH_SHADER))
+       return false;
+ 
++   /* Samsung Xclipse 920: indirect mesh draws hang the GPU and task shaders need gang submit,
++    * which its vendor driver never used. */
++   if (pdev->info.gfx11_shader_core)
++      return false;
++
+    return pdev->use_ngg && !pdev->use_llvm && pdev->info.gfx_level >= GFX10_3 && radv_compute_queue_enabled(pdev) &&
+           !pdev->info.has_taskmesh_indirect0_bug;
+ }
+@@ -270,6 +275,10 @@ radv_enable_rt(const struct radv_physical_device *pdev)
+    if (!pdev->info.compiler_info.has_image_bvh_intersect_ray && !radv_emulate_rt(pdev))
+       return false;
+ 
++   /* Samsung Xclipse 920: ray tracing needs more GFX10.3-front-end work than is done here. */
++   if (pdev->info.gfx11_shader_core)
++      return false;
++
+    if (pdev->use_llvm)
+       return false;
+ 
+@@ -299,7 +308,8 @@ radv_is_dcc_disabled(const struct radv_physical_device *pdev)
+ {
+    const struct radv_instance *instance = radv_physical_device_instance(pdev);
+ 
+-   return RADV_DEBUG(instance, NO_DCC) || pdev->drirc.debug.disable_dcc;
++   /* Samsung Xclipse 920: DCC is not brought up yet. */
++   return RADV_DEBUG(instance, NO_DCC) || pdev->drirc.debug.disable_dcc || pdev->info.gfx11_shader_core;
+ }
+ 
+ static bool
+@@ -521,6 +531,28 @@ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
+ 
+    unsigned type_count = 0;
+ 
++   /* A GPU without any VRAM (Samsung Xclipse 920: the kernel reports no VRAM and no APU flag) has
++    * only the GTT heap. It is the device's memory, so mark it DEVICE_LOCAL (Vulkan requires one
++    * such heap) and add a device-local type that is never mapped by the CPU. */
++   const bool gtt_only = vram_index < 0 && visible_vram_index < 0 && gart_index >= 0;
++   if (gtt_only) {
++      pdev->memory_properties.memoryHeaps[gart_index].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
++
++      pdev->memory_domains[type_count] = RADEON_DOMAIN_GTT;
++      pdev->memory_flags[type_count] = RADEON_FLAG_GTT_WC | RADEON_FLAG_NO_CPU_ACCESS;
++      pdev->memory_properties.memoryTypes[type_count++] = (VkMemoryType){
++         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++         .heapIndex = gart_index,
++      };
++
++      pdev->memory_domains[type_count] = RADEON_DOMAIN_GTT;
++      pdev->memory_flags[type_count] = RADEON_FLAG_GTT_WC | RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_32BIT;
++      pdev->memory_properties.memoryTypes[type_count++] = (VkMemoryType){
++         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++         .heapIndex = gart_index,
++      };
++   }
++
+    if (vram_index >= 0 || visible_vram_index >= 0) {
+       pdev->memory_domains[type_count] = RADEON_DOMAIN_VRAM;
+       pdev->memory_flags[type_count] = RADEON_FLAG_NO_CPU_ACCESS;
+@@ -580,6 +612,12 @@ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
+          .heapIndex = gart_index,
+       };
+    }
++   /* On a GTT-only device every GTT type is device memory. */
++   if (gtt_only) {
++      for (unsigned i = 0; i < type_count; i++)
++         pdev->memory_properties.memoryTypes[i].propertyFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++   }
++
+    pdev->memory_properties.memoryTypeCount = type_count;
+ 
+    if (radv_tmz_enabled(pdev)) {
+@@ -1038,7 +1076,8 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
+       .samplerAnisotropy = true,
+       .textureCompressionETC2 = pdev->info.has_etc_support || pdev->emulate_etc2,
+       .textureCompressionASTC_LDR = pdev->emulate_astc,
+-      .textureCompressionBC = true,
++      /* The Samsung Xclipse 920 texture unit has no BC4-BC7 decoder. */
++      .textureCompressionBC = !pdev->info.gfx11_shader_core,
+       .occlusionQueryPrecise = true,
+       .pipelineStatisticsQuery = true,
+       .vertexPipelineStoresAndAtomics = true,
+@@ -1802,7 +1841,8 @@ radv_init_image_properties(struct radv_physical_device *pdev)
+ static void
+ radv_get_physical_device_properties(struct radv_physical_device *pdev)
+ {
+-   VkSampleCountFlags sample_counts = 0xf;
++   /* Samsung Xclipse 920: 8x MSAA resolves garbage; its vendor driver exposes up to 4x. */
++   VkSampleCountFlags sample_counts = pdev->info.gfx11_shader_core ? 0x7 : 0xf;
+ 
+    size_t max_descriptor_set_size = radv_max_descriptor_set_size();
+ 
+@@ -2186,7 +2226,8 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
+ 
+       /* VK_EXT_sample_locations */
+       .sampleLocationSampleCounts = (pdev->info.gfx_level >= GFX10 ? VK_SAMPLE_COUNT_1_BIT : 0) |
+-                                    VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT,
++                                    VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT |
++                                    (pdev->info.gfx11_shader_core ? 0 : VK_SAMPLE_COUNT_8_BIT),
+       .maxSampleLocationGridSize = (VkExtent2D){2, 2},
+       .sampleLocationCoordinateRange = {0.0f, 0.9375f},
+       .sampleLocationSubPixelBits = 4,
+@@ -2801,7 +2842,9 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    pdev->emulate_etc2 = !pdev->info.has_etc_support;
+    pdev->emulate_astc = true;
+ #else
+-   pdev->emulate_etc2 = !pdev->info.has_etc_support && pdev->drirc.features.require_etc2;
++   /* Without BC (Samsung Xclipse 920), Vulkan requires ETC2 or ASTC: emulate ETC2. */
++   pdev->emulate_etc2 = !pdev->info.has_etc_support &&
++                        (pdev->drirc.features.require_etc2 || pdev->info.gfx11_shader_core);
+    pdev->emulate_astc = pdev->drirc.features.require_astc;
+ #endif
+ 
+@@ -2819,7 +2862,9 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+ 
+    pdev->dcc_msaa_allowed = (instance->perftest_flags & RADV_PERFTEST_DCC_MSAA);
+ 
+-   pdev->use_fmask = pdev->info.compiler_info.has_fmask && !(RADV_DEBUG(instance, NO_FMASK));
++   /* The Xclipse 920 texture unit handles MSAA the GFX11 way, without FMASK. */
++   pdev->use_fmask = pdev->info.compiler_info.has_fmask && !(RADV_DEBUG(instance, NO_FMASK)) &&
++                     !pdev->info.gfx11_shader_core;
+ 
+    pdev->force_64_byte_sampled_image = !pdev->use_fmask && pdev->drirc.debug.force_64_byte_sampled_image;
+ 
+@@ -2853,7 +2898,8 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    /* TODO: Investigate if NGG culling helps on GFX11. */
+    pdev->use_ngg_culling = pdev->use_ngg &&
+                            (pdev->info.gfx_level == GFX10 ||
+-                            (pdev->info.gfx_level == GFX10_3 && pdev->info.family != CHIP_RAPHAEL_MENDOCINO) ||
++                            (pdev->info.gfx_level == GFX10_3 && pdev->info.family != CHIP_RAPHAEL_MENDOCINO &&
++                             !pdev->info.gfx11_shader_core /* back-to-back culling draws hang */) ||
+                             instance->perftest_flags & RADV_PERFTEST_NGGC) &&
+                            !(RADV_DEBUG(instance, NO_NGGC));
+ 
+@@ -3515,7 +3561,9 @@ radv_GetPhysicalDeviceMultisamplePropertiesEXT(VkPhysicalDevice physicalDevice,
+    VK_FROM_HANDLE(radv_physical_device, pdev, physicalDevice);
+ 
+    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
+-   VkSampleCountFlagBits supported_samples = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT;
++   VkSampleCountFlagBits supported_samples = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
++   if (!pdev->info.gfx11_shader_core)
++      supported_samples |= VK_SAMPLE_COUNT_8_BIT;
+    if (pdev->info.gfx_level >= GFX10)
+       supported_samples |= VK_SAMPLE_COUNT_1_BIT;
+ 
+diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipeline_graphics.c
+index 8e0c4362fe7..1514cd7f114 100644
+--- a/src/amd/vulkan/radv_pipeline_graphics.c
++++ b/src/amd/vulkan/radv_pipeline_graphics.c
+@@ -404,7 +404,7 @@ radv_pipeline_init_vertex_input_state(const struct radv_device *device, struct r
+    struct radv_dynamic_state *dynamic = &pipeline->dynamic_state;
+ 
+    if (vs->info.vs.use_per_attribute_vb_descs) {
+-      const enum amd_gfx_level gfx_level = pdev->info.gfx_level;
++      const enum amd_gfx_level gfx_level = pdev->info.desc_gfx_level;
+       const bool alpha_adjust = pdev->info.compiler_info.has_vtx_format_alpha_adjust_bug;
+       const struct ac_vtx_format_info *vtx_info_table = ac_get_vtx_format_info_table(gfx_level, alpha_adjust);
+ 
+diff --git a/src/amd/vulkan/radv_query.c b/src/amd/vulkan/radv_query.c
+index 061991c1061..dc8e604ce1c 100644
+--- a/src/amd/vulkan/radv_query.c
++++ b/src/amd/vulkan/radv_query.c
+@@ -144,7 +144,8 @@ radv_emit_event_write(const struct radeon_info *info, struct radv_cmd_stream *cs
+          radeon_emit(PKT3(PKT3_EVENT_WRITE_ZPASS, 1, 0));
+       } else {
+          radeon_emit(PKT3(PKT3_EVENT_WRITE, 2, 0));
+-         if (info->gfx_level >= GFX11) {
++         /* The Samsung Xclipse 920 DB ignores ZPASS_DONE and counts the GFX11 way. */
++         if (info->gfx_level >= GFX11 || info->gfx11_shader_core) {
+             radeon_emit(EVENT_TYPE(V_028A90_PIXEL_PIPE_STAT_DUMP) | EVENT_INDEX(1));
+          } else {
+             radeon_emit(EVENT_TYPE(V_028A90_ZPASS_DONE) | EVENT_INDEX(1));
+diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+index 43656077488..81ac6905675 100644
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -241,7 +241,10 @@ radv_set_ring_buffer(const struct radv_physical_device *pdev, struct radeon_wins
+             PIPE_SWIZZLE_Z,
+             PIPE_SWIZZLE_W,
+          },
+-      .swizzle_enable = swizzle_enable,
++      /* Xclipse 920: the buffer unit takes the GFX11 descriptor layout but reads swizzle-enable at
++       * GFX10.3's bit 31, which is GFX11 value 2. With value 1 the GSVS ring is not swizzled and
++       * the GS copy shader reads zeros. */
++      .swizzle_enable = swizzle_enable && pdev->info.gfx11_shader_core ? 2 : swizzle_enable,
+       .element_size = element_size,
+       .index_stride = index_stride,
+       .add_tid = add_tid,
+@@ -249,7 +252,7 @@ radv_set_ring_buffer(const struct radv_physical_device *pdev, struct radeon_wins
+       .has_desc_resource_level = pdev->info.compiler_info.has_desc_resource_level,
+    };
+ 
+-   ac_build_buffer_descriptor(pdev->info.gfx_level, &ac_state, desc);
++   ac_build_buffer_descriptor(pdev->info.desc_gfx_level, &ac_state, desc);
+ }
+ 
+ static void
+@@ -334,7 +337,7 @@ radv_fill_shader_rings(struct radv_device *device, uint32_t *desc, struct radeon
+    if (ge_rings_bo) {
+       assert(pdev->info.gfx_level >= GFX11);
+ 
+-      ac_build_attr_ring_descriptor(pdev->info.gfx_level, pdev->info.compiler_info.has_desc_resource_level,
++      ac_build_attr_ring_descriptor(pdev->info.desc_gfx_level, pdev->info.compiler_info.has_desc_resource_level,
+                                     radv_buffer_get_va(ge_rings_bo), pdev->info.total_attribute_pos_prim_ring_size, 0,
+                                     &desc[0]);
+    }
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index 037aa9200d0..beff1625acd 100644
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -1063,6 +1063,12 @@ radv_create_shader_arena(struct radv_device *device, struct radv_shader_free_lis
+    else
+       flags |= (pdev->info.cpdma_prefetch_writes_memory ? 0 : RADEON_FLAG_READ_ONLY);
+ 
++   /* Without VRAM (Samsung Xclipse 920) the arena ends up in GTT. With a cached CPU mapping the
++    * GPU's instruction fetch does not see shader code written with memcpy(), so map it
++    * write-combined. */
++   if (!pdev->info.vram_size_kb)
++      flags |= RADEON_FLAG_GTT_WC;
++
+    if (replayable)
+       flags |= RADEON_FLAG_REPLAYABLE;
+ 
+@@ -1521,11 +1527,17 @@ radv_destroy_shader_upload_queue(struct radv_device *device)
+ }
+ 
+ static bool
+-radv_should_use_wgp_mode(enum amd_gfx_level gfx_level, mesa_shader_stage stage, const struct radv_shader_info *info)
++radv_should_use_wgp_mode(const struct ac_compiler_info *ac, mesa_shader_stage stage, const struct radv_shader_info *info)
+ {
++   const enum amd_gfx_level gfx_level = ac->gfx_level;
++
+    if (gfx_level < GFX10)
+       return false;
+ 
++   /* Samsung Xclipse 920: image loads return zeros in WGP mode. */
++   if (ac->desc_gfx_level > gfx_level)
++      return false;
++
+    /* Disable the WGP mode on gfx10.3 because it can hang. (it
+     * happened on VanGogh) Let's disable it on all chips that
+     * disable exactly 1 CU per SA for GS.
+@@ -2879,7 +2891,9 @@ radv_aco_fill_compiler_options(struct aco_compiler_options *aco_info, const stru
+    aco_info->compiler_info = compiler_info->ac;
+    aco_info->is_opengl = false;
+    aco_info->optimisations_disabled = stage_key->optimisations_disabled;
+-   aco_info->gfx_level = compiler_info->ac->gfx_level;
++   /* Samsung Xclipse 920: the shader core decodes the GFX11 ISA behind a GFX10.3 front end. */
++   aco_info->gfx11_isa_on_gfx10_3 = compiler_info->ac->desc_gfx_level > compiler_info->ac->gfx_level;
++   aco_info->gfx_level = compiler_info->ac->desc_gfx_level;
+    aco_info->family = compiler_info->debug.family;
+    aco_info->address32_hi = compiler_info->hw.address32_hi;
+ }
+@@ -3080,6 +3094,7 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
+       ac_nir_lower_ps_late_options late_options = {
+          .gfx_level = gfx_level,
+          .use_aco = !use_llvm,
++         .gfx11_export_conventions = compiler_info->ac->desc_gfx_level > compiler_info->ac->gfx_level,
+          .bc_optimize_for_persp = G_0286CC_PERSP_CENTER_ENA(stage->info.ps.spi_ps_input_ena) &&
+                                   G_0286CC_PERSP_CENTROID_ENA(stage->info.ps.spi_ps_input_ena),
+          .bc_optimize_for_linear = G_0286CC_LINEAR_CENTER_ENA(stage->info.ps.spi_ps_input_ena) &&
+@@ -3268,7 +3283,7 @@ radv_shader_nir_to_asm(const struct radv_compiler_info *compiler_info, struct ra
+    struct radv_shader_info *info = &pl_stage->info;
+    const struct radv_shader_args *args = &pl_stage->args;
+ 
+-   bool wgp_mode = radv_should_use_wgp_mode(compiler_info->ac->gfx_level, stage, info);
++   bool wgp_mode = radv_should_use_wgp_mode(compiler_info->ac, stage, info);
+    bool dump_shader = false;
+    for (unsigned i = 0; i < shader_count; ++i)
+       dump_shader |= radv_can_dump_shader(compiler_info, shaders[i]);
+@@ -3374,7 +3389,7 @@ radv_create_trap_handler_shader(struct radv_device *device)
+    radv_aco_convert_shader_info(&ac_info, &stage.info, &stage.args, &device->compiler_info);
+ 
+    struct aco_compiler_options ac_opts;
+-   bool wgp_mode = radv_should_use_wgp_mode(pdev->info.gfx_level, MESA_SHADER_COMPUTE, &stage.info);
++   bool wgp_mode = radv_should_use_wgp_mode(&pdev->info.compiler_info, MESA_SHADER_COMPUTE, &stage.info);
+    radv_aco_fill_compiler_options(&ac_opts, &device->compiler_info, &stage_key, NULL, wgp_mode, dump_shader);
+ 
+    aco_compile_trap_handler(&ac_opts, &ac_info, &stage.args.ac, &radv_aco_build_shader_binary, (void **)&binary);
+diff --git a/src/amd/vulkan/tools/radv_debug_hang.c b/src/amd/vulkan/tools/radv_debug_hang.c
+index f3c344669b0..e0ef00aebe8 100644
+--- a/src/amd/vulkan/tools/radv_debug_hang.c
++++ b/src/amd/vulkan/tools/radv_debug_hang.c
+@@ -1076,7 +1076,7 @@ radv_trap_handler_init(struct radv_device *device)
+       .has_desc_resource_level = pdev->info.compiler_info.has_desc_resource_level,
+    };
+ 
+-   ac_build_buffer_descriptor(pdev->info.gfx_level, &ac_state, desc);
++   ac_build_buffer_descriptor(pdev->info.desc_gfx_level, &ac_state, desc);
+ 
+    memcpy(device->tma_ptr, desc, sizeof(desc));
+ 
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+index 33122c658ad..91f42edc0fa 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -568,6 +568,13 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+    request.alloc_size = size;
+    request.phys_alignment = alignment;
+ 
++   /* A GPU without VRAM (Samsung Xclipse 920): place internal VRAM requests in GTT, mapped
++    * write-combined as a VRAM buffer would be. */
++   if (!ws->info.vram_size_kb && (initial_domain & RADEON_DOMAIN_VRAM)) {
++      initial_domain = (initial_domain & ~RADEON_DOMAIN_VRAM) | RADEON_DOMAIN_GTT;
++      flags |= RADEON_FLAG_GTT_WC;
++   }
++
+    if (initial_domain & RADEON_DOMAIN_VRAM) {
+       request.preferred_heap |= AMDGPU_GEM_DOMAIN_VRAM;
+       request.flags |= AMDGPU_GEM_CREATE_CPU_GTT_USWC;
+-- 
+2.56.1
+

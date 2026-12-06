@@ -1,0 +1,181 @@
+From 4ead082eb24c67d022e3f28de2506d6d9c01b3a8 Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Fri, 4 Dec 2026 13:27:50 +0100
+Subject: [PATCH 03/11] amd: program the Xclipse 920 texture unit, CB and DB
+ the GFX11 way
+
+On the Xclipse 920 the blocks that consume shader output and resource
+descriptors follow GFX11 conventions while the command processor and
+register map are GFX10.3:
+
+- texture descriptors: the IMG_FORMAT enum and the MAX_MIP/MIN_LOD
+  fields use the GFX11 layout (desc_gfx_level);
+- CB_COLOR_ATTRIB: the MSAA fields use a GFX11-like layout, as the
+  vendor driver programs them (NUM_FRAGMENTS in [1:0], log2(samples)
+  in [5:3]);
+- MSAA surfaces get no CMASK: the texture unit cannot decode
+  CMASK-tagged blocks;
+- occlusion queries use the GFX11 PIXEL_PIPE_STAT mechanism, the DB
+  ignores ZPASS_DONE;
+- pixel shaders run with SPI_SHADER_PGM_RSRC3_PS.LDS_GROUP_SIZE set,
+  as on GFX11;
+- pixel shader exports use the GFX11 conventions (one enable bit per
+  VGPR, no COMPR); drivers opt in with gfx11_export_conventions.
+
+All behaviour is keyed on radeon_info::gfx11_shader_core or
+desc_gfx_level, so other GPUs are unaffected.
+
+Derived from JimVulkan/radv-xclipse (MIT), Linux-only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/amd/common/ac_cmdbuf.c                |  8 ++++++--
+ src/amd/common/ac_descriptors.c           | 16 ++++++++++++++--
+ src/amd/common/ac_surface.c               |  5 +++++
+ src/amd/common/nir/ac_nir.h               |  3 +++
+ src/amd/common/nir/ac_nir_lower_ps_late.c | 12 +++++++-----
+ 5 files changed, 35 insertions(+), 9 deletions(-)
+
+diff --git a/src/amd/common/ac_cmdbuf.c b/src/amd/common/ac_cmdbuf.c
+index ea67cbf1c2b..2caa8c0ca7b 100644
+--- a/src/amd/common/ac_cmdbuf.c
++++ b/src/amd/common/ac_cmdbuf.c
+@@ -439,7 +439,10 @@ gfx10_init_graphics_preamble_state(const struct ac_preamble_state *state,
+    ac_pm4_set_reg(pm4, R_00B01C_SPI_SHADER_PGM_RSRC3_PS,
+                   ac_apply_cu_en(S_00B01C_CU_EN(cu_mask_ps) |
+                                  S_00B01C_WAVE_LIMIT_GFX7(0x3F) |
+-                                 S_00B01C_LDS_GROUP_SIZE_GFX11(info->gfx_level >= GFX11),
++                                 /* The Xclipse 920 runs GFX11 pixel shaders; its vendor driver
++                                  * sets LDS_GROUP_SIZE too. */
++                                 S_00B01C_LDS_GROUP_SIZE_GFX11(info->gfx_level >= GFX11 ||
++                                                               info->gfx11_shader_core),
+                                  C_00B01C_CU_EN, 0, info));
+    ac_pm4_set_reg(pm4, R_00B0C0_SPI_SHADER_REQ_CTRL_PS,
+                   S_00B0C0_SOFT_GROUPING_EN(1) |
+@@ -613,7 +616,8 @@ gfx10_init_graphics_preamble_state(const struct ac_preamble_state *state,
+    ac_pm4_set_reg(pm4, R_030A00_PA_SU_LINE_STIPPLE_VALUE, 0);
+    ac_pm4_set_reg(pm4, R_030A04_PA_SC_LINE_STIPPLE_STATE, 0);
+ 
+-   if (info->gfx_level >= GFX11) {
++   /* The Xclipse 920 DB counts occlusion the GFX11 way (PIXEL_PIPE_STAT_*), ZPASS_DONE is ignored. */
++   if (info->gfx_level >= GFX11 || info->gfx11_shader_core) {
+       uint64_t rb_mask = BITFIELD64_MASK(info->max_render_backends);
+ 
+       ac_pm4_cmd_add(pm4, PKT3(PKT3_EVENT_WRITE, 2, 0));
+diff --git a/src/amd/common/ac_descriptors.c b/src/amd/common/ac_descriptors.c
+index 0f8b4e0dba4..d990a3e281d 100644
+--- a/src/amd/common/ac_descriptors.c
++++ b/src/amd/common/ac_descriptors.c
+@@ -579,7 +579,9 @@ ac_build_gfx10_texture_descriptor(const struct radeon_info *info, const struct a
+ {
+    const struct radeon_surf *surf = state->surf;
+    const struct util_format_description *fmt_desc = util_format_description(state->format);
+-   const uint32_t img_format = ac_get_gfx10_img_format(info->gfx_level, state);
++   /* The texture unit consumes this descriptor, so its FORMAT enum follows the texture unit's
++    * generation, which is not gfx_level on the Xclipse 920 (radeon_info::desc_gfx_level). */
++   const uint32_t img_format = ac_get_gfx10_img_format(info->desc_gfx_level, state);
+    const struct ac_surf_nbc_view *nbc_view = state->gfx10.nbc_view;
+    uint32_t num_samples;
+ 
+@@ -621,7 +623,7 @@ ac_build_gfx10_texture_descriptor(const struct radeon_info *info, const struct a
+       max_mip = nbc_view->num_levels - 1;
+ 
+    const uint32_t min_lod_clamped = util_unsigned_fixed(CLAMP(state->min_lod, 0, 15), 8);
+-   if (info->gfx_level >= GFX11) {
++   if (info->desc_gfx_level >= GFX11) {
+       desc[1] |= S_00A004_MAX_MIP_GFX11(max_mip);
+       desc[5] |= S_00A014_MIN_LOD_LO_GFX11(min_lod_clamped);
+       desc[6] |= S_00A018_MIN_LOD_HI(min_lod_clamped >> 5);
+@@ -1474,6 +1476,16 @@ ac_init_gfx10_cb_surface(const struct radeon_info *info, const struct ac_cb_stat
+                              S_028C74_NUM_FRAGMENTS_GFX6(util_logbase2(state->num_storage_samples)) |
+                              S_028C74_FORCE_DST_ALPHA_1_GFX6(force_dst_alpha_1);
+       cb->cb_dcc_control |= S_028C78_INDEPENDENT_128B_BLOCKS_GFX10(surf->u.gfx9.color.dcc.independent_128B_blocks);
++
++      /* Xclipse 920: the CB reads the MSAA fields of CB_COLOR_ATTRIB in a GFX11-like layout,
++       * NUM_FRAGMENTS in bits [1:0] and log2(samples) in [5:3], as the vendor driver programs it
++       * (0x9 for 2x, 0x12 for 4x). With the GFX10.3 layout, 2x and 8x resolve garbage. */
++      if (info->gfx11_shader_core && state->num_storage_samples > 1) {
++         cb->cb_color_attrib &= ~0xfffffu;
++         cb->cb_color_attrib |= S_028C74_NUM_FRAGMENTS_GFX11(util_logbase2(state->num_storage_samples)) |
++                                S_028C74_FORCE_DST_ALPHA_1_GFX11(force_dst_alpha_1) |
++                                util_logbase2(state->num_samples) << 3;
++      }
+    }
+ }
+ 
+diff --git a/src/amd/common/ac_surface.c b/src/amd/common/ac_surface.c
+index f94cc7033de..c7be338b0f2 100644
+--- a/src/amd/common/ac_surface.c
++++ b/src/amd/common/ac_surface.c
+@@ -4608,6 +4608,11 @@ int ac_compute_surface(struct ac_addrlib *addrlib, const struct radeon_info *inf
+       surf->alignment_log2 = MAX2(surf->alignment_log2, surf->fmask_alignment_log2);
+    }
+ 
++   /* Xclipse 920: MSAA the GFX11 way, without CMASK. Its texture unit cannot decode
++    * CMASK-tagged blocks of an MSAA surface. */
++   if (info->gfx11_shader_core && config->info.samples >= 2)
++      surf->cmask_size = 0;
++
+    /* Single-sample CMASK is in a separate buffer. */
+    if (surf->cmask_size && config->info.samples >= 2) {
+       surf->cmask_offset = align64(surf->total_size, 1ull << surf->cmask_alignment_log2);
+diff --git a/src/amd/common/nir/ac_nir.h b/src/amd/common/nir/ac_nir.h
+index fa56ca88fd6..499a4c6b1f5 100644
+--- a/src/amd/common/nir/ac_nir.h
++++ b/src/amd/common/nir/ac_nir.h
+@@ -415,6 +415,9 @@ ac_nir_lower_sample_mask_in(nir_shader *nir, const ac_nir_lower_sample_mask_in_o
+ typedef struct {
+    enum amd_gfx_level gfx_level;
+    bool use_aco;
++   /* Xclipse 920: GFX11 export conventions (one enable bit per VGPR, no COMPR) with a GFX10.3
++    * gfx_level. */
++   bool gfx11_export_conventions;
+ 
+    /* System values. */
+    bool bc_optimize_for_persp;
+diff --git a/src/amd/common/nir/ac_nir_lower_ps_late.c b/src/amd/common/nir/ac_nir_lower_ps_late.c
+index 04d5cd1c557..78212f776c4 100644
+--- a/src/amd/common/nir/ac_nir_lower_ps_late.c
++++ b/src/amd/common/nir/ac_nir_lower_ps_late.c
+@@ -209,17 +209,19 @@ emit_ps_mrtz_export(nir_builder *b, lower_ps_state *s, nir_def *mrtz_alpha)
+    if (format == V_028710_SPI_SHADER_UINT16_ABGR) {
+       assert(!s->depth && !mrtz_alpha);
+ 
+-      if (s->options->gfx_level < GFX11)
++      const bool gfx11_exp = s->options->gfx_level >= GFX11 || s->options->gfx11_export_conventions;
++
++      if (!gfx11_exp)
+          flags |= AC_EXP_FLAG_COMPRESSED;
+ 
+       if (s->stencil) {
+          outputs[0] = nir_ishl_imm(b, s->stencil, 16);
+-         enabled_channels |= s->options->gfx_level >= GFX11 ? 0x1 : 0x3;
++         enabled_channels |= gfx11_exp ? 0x1 : 0x3;
+       }
+ 
+       if (s->sample_mask) {
+          outputs[1] = s->sample_mask;
+-         enabled_channels |= s->options->gfx_level >= GFX11 ? 0x2 : 0xc;
++         enabled_channels |= gfx11_exp ? 0x2 : 0xc;
+       }
+    } else {
+       if (s->depth) {
+@@ -498,13 +500,13 @@ emit_ps_color_export(nir_builder *b, lower_ps_state *s, unsigned output_index, u
+             }
+          }
+ 
+-         if (s->options->gfx_level >= GFX11)
++         if (s->options->gfx_level >= GFX11 || s->options->gfx11_export_conventions)
+             enabled_channels |= BITFIELD_BIT(i);
+          else
+             enabled_channels |= 0x3 << (i * 2);
+       }
+ 
+-      if (s->options->gfx_level < GFX11)
++      if (s->options->gfx_level < GFX11 && !s->options->gfx11_export_conventions)
+          flags |= AC_EXP_FLAG_COMPRESSED;
+    }
+    }
+-- 
+2.56.1
+

@@ -1,0 +1,418 @@
+From e44a5b9bfa07849c9a1b102edea48ec19b2d6211 Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Fri, 4 Dec 2026 13:42:48 +0100
+Subject: [PATCH 06/11] radeonsi: support the Samsung Xclipse 920
+
+Bring up radeonsi on the Xclipse 920 (radeon_info::gfx11_shader_core):
+
+- always compile with ACO, for GFX11 with gfx11_isa_on_gfx10_3 (LLVM
+  would target the GFX10.3 front end);
+- build buffer, ring and image-format lookups with desc_gfx_level,
+  including the scratch descriptor's swizzle-enable bit;
+- pixel shader exports use the GFX11 conventions;
+- occlusion counts the GFX11 way; no CMASK fast clears;
+- never send the RB+ blend optimisation hints: with them the CB skips
+  destination reads and colour writes do not land;
+- do not force the 32_R downconvert without colour outputs, and do not
+  cache CB/DB data in GL2, as RADV;
+- FMASK, NGG culling and DCC off, and at most 4x MSAA (8x resolves
+  garbage); BC4-BC7 not supported by the texture
+  unit, so st/mesa decodes RGTC and BPTC at upload;
+- the chip has no VRAM: place VRAM requests in write-combined GTT and
+  report GTT as video memory;
+- expose FP16 even without F16C on the CPU (aarch64).
+
+Derived from JimVulkan/radeonsi-xclipse (MIT), Linux-only: Android EGL
+and gralloc glue, profilers and workarounds for the vendor kernel are
+not carried.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../drivers/radeonsi/gfx/si_gfx_screen.c      |  8 +++-
+ .../drivers/radeonsi/gfx/si_nir_lower_abi.c   | 10 ++---
+ .../radeonsi/gfx/si_nir_lower_resource.c      |  2 +-
+ src/gallium/drivers/radeonsi/gfx/si_shader.c  |  1 +
+ .../drivers/radeonsi/gfx/si_shader_aco.c      |  7 +++-
+ src/gallium/drivers/radeonsi/si_clear.c       |  5 ++-
+ src/gallium/drivers/radeonsi/si_descriptors.c |  8 ++--
+ src/gallium/drivers/radeonsi/si_get.c         |  4 +-
+ src/gallium/drivers/radeonsi/si_pipe.c        |  5 +++
+ src/gallium/drivers/radeonsi/si_query.c       |  6 ++-
+ src/gallium/drivers/radeonsi/si_state.c       | 40 +++++++++++++------
+ src/gallium/winsys/amdgpu/drm/amdgpu_bo.c     |  8 ++++
+ 12 files changed, 73 insertions(+), 31 deletions(-)
+
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_gfx_screen.c b/src/gallium/drivers/radeonsi/gfx/si_gfx_screen.c
+index b5488d2480f..0ac3799db08 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_gfx_screen.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_gfx_screen.c
+@@ -418,7 +418,10 @@ static void si_init_shader_caps(struct si_screen *sscreen)
+       /* We need F16C for fast FP16 conversions in glUniform.
+        * It's supported since Intel Ivy Bridge and AMD Bulldozer.
+        */
+-      bool has_16bit_alu = sscreen->info.gfx_level >= GFX8 && util_get_cpu_caps()->has_f16c;
++      /* Without F16C (aarch64), fp16 uniform conversions are slower but correct; enable it where
++       * the GPU side matters most, the Samsung Xclipse 920. */
++      bool has_16bit_alu = sscreen->info.gfx_level >= GFX8 &&
++                           (util_get_cpu_caps()->has_f16c || sscreen->info.gfx11_shader_core);
+ 
+       caps->fp16 = has_16bit_alu;
+       caps->fp16_derivatives = has_16bit_alu;
+@@ -908,6 +911,9 @@ bool si_init_gfx_screen(struct si_screen *sscreen) {
+ #if AMD_LLVM_AVAILABLE
+    sscreen->use_aco = support_aco && sscreen->info.has_image_opcodes &&
+                       !(sscreen->shader_debug_flags & DBG(USE_LLVM));
++   /* LLVM would compile for the Xclipse 920's GFX10.3 front end, not its GFX11 shader core. */
++   if (sscreen->info.gfx11_shader_core)
++      sscreen->use_aco = true;
+ #else
+    sscreen->use_aco = true;
+ #endif
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_nir_lower_abi.c b/src/gallium/drivers/radeonsi/gfx/si_nir_lower_abi.c
+index 83785c45735..e072e991326 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_nir_lower_abi.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_nir_lower_abi.c
+@@ -59,7 +59,7 @@ static nir_def *build_attr_ring_desc(nir_builder *b, struct si_shader *shader,
+    unsigned stride = 16 * total_params;
+    uint32_t desc[4];
+ 
+-   ac_build_attr_ring_descriptor(sel->screen->info.gfx_level,
++   ac_build_attr_ring_descriptor(sel->screen->info.desc_gfx_level,
+                                  sel->screen->info.compiler_info.has_desc_resource_level,
+                                  (uint64_t)sel->screen->info.address32_hi << 32,
+                                  0xffffffff, stride, desc);
+@@ -80,7 +80,7 @@ static nir_def *build_tess_ring_desc(nir_builder *b, struct si_screen *screen,
+    nir_def *addr = ac_nir_load_arg(b, &args->ac, args->tes_offchip_addr);
+    uint32_t desc[4];
+ 
+-   ac_build_raw_buffer_descriptor(screen->info.gfx_level,
++   ac_build_raw_buffer_descriptor(screen->info.desc_gfx_level,
+                                   screen->info.compiler_info.has_desc_resource_level,
+                                   (uint64_t)screen->info.address32_hi << 32,
+                                   0xffffffff, desc);
+@@ -168,7 +168,7 @@ static bool build_gsvs_ring_desc(nir_builder *b, struct lower_abi_state *s)
+          };
+          uint32_t tmp_desc[4];
+ 
+-         ac_build_buffer_descriptor(sel->screen->info.gfx_level, &buffer_state, tmp_desc);
++         ac_build_buffer_descriptor(sel->screen->info.desc_gfx_level, &buffer_state, tmp_desc);
+ 
+          nir_def *desc[4];
+          desc[0] = nir_unpack_64_2x32_split_x(b, base_addr);
+@@ -205,7 +205,7 @@ static nir_def *build_task_ring_desc(nir_builder *b, struct lower_abi_state *s,
+    };
+ 
+    unsigned desc[4];
+-   ac_build_buffer_descriptor(screen->info.gfx_level, &ac_state, desc);
++   ac_build_buffer_descriptor(screen->info.desc_gfx_level, &ac_state, desc);
+ 
+    nir_def *addr = ac_nir_load_arg(b, &s->args->ac, s->args->task_ring_addr);
+    unsigned offset = payload ? info->payload_ring_offset : info->draw_ring_offset;
+@@ -235,7 +235,7 @@ static nir_def *build_mesh_scratch_ring_desc(nir_builder *b, struct lower_abi_st
+    };
+ 
+    unsigned desc[4];
+-   ac_build_buffer_descriptor(screen->info.gfx_level, &ac_state, desc);
++   ac_build_buffer_descriptor(screen->info.desc_gfx_level, &ac_state, desc);
+ 
+    nir_def *comp[] = {
+       ac_nir_load_arg(b, &s->args->ac, s->args->mesh_scratch_ring_addr),
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_nir_lower_resource.c b/src/gallium/drivers/radeonsi/gfx/si_nir_lower_resource.c
+index 35517adb79b..534724f5eaf 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_nir_lower_resource.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_nir_lower_resource.c
+@@ -43,7 +43,7 @@ static nir_def *load_ubo_desc_fast_path(nir_builder *b, nir_def *addr_lo,
+    };
+    uint32_t desc[4];
+ 
+-   ac_build_buffer_descriptor(sel->screen->info.gfx_level, &buffer_state, desc);
++   ac_build_buffer_descriptor(sel->screen->info.desc_gfx_level, &buffer_state, desc);
+ 
+    return nir_vec4(b, addr_lo, nir_imm_int(b, desc[1]), nir_imm_int(b, desc[2]),
+                    nir_imm_int(b, desc[3]));
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_shader.c b/src/gallium/drivers/radeonsi/gfx/si_shader.c
+index c0c7768cc4f..6eff43ee4eb 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader.c
+@@ -1062,6 +1062,7 @@ static void si_postprocess_nir(struct si_nir_shader_ctx *ctx)
+       ac_nir_lower_ps_late_options late_options = {
+          .gfx_level = sel->screen->info.gfx_level,
+          .use_aco = nir->info.use_aco_amd,
++         .gfx11_export_conventions = sel->screen->info.gfx11_shader_core,
+          .bc_optimize_for_persp = key->ps.part.prolog.bc_optimize_for_persp,
+          .bc_optimize_for_linear = key->ps.part.prolog.bc_optimize_for_linear,
+          .uses_discard = shader->info.uses_discard,
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_shader_aco.c b/src/gallium/drivers/radeonsi/gfx/si_shader_aco.c
+index 8d7c762ec1b..bb3166817f6 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader_aco.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader_aco.c
+@@ -44,7 +44,9 @@ si_fill_aco_options(struct si_screen *screen, mesa_shader_stage stage,
+    options->is_opengl = true;
+ 
+    options->family = screen->info.family;
+-   options->gfx_level = screen->info.gfx_level;
++   /* Samsung Xclipse 920: the shader core decodes the GFX11 ISA behind a GFX10.3 front end. */
++   options->gfx_level = screen->info.desc_gfx_level;
++   options->gfx11_isa_on_gfx10_3 = screen->info.gfx11_shader_core;
+    options->address32_hi = screen->info.address32_hi;
+ }
+ 
+@@ -192,7 +194,8 @@ si_aco_resolve_symbols(struct si_shader *shader, uint32_t *code_for_write,
+       case aco_symbol_scratch_addr_hi:
+          value = S_008F04_BASE_ADDRESS_HI(scratch_va >> 32);
+ 
+-         if (sel->screen->info.gfx_level >= GFX11)
++         /* A buffer descriptor: it follows the texture unit (desc_gfx_level). */
++         if (sel->screen->info.desc_gfx_level >= GFX11)
+             value |= S_008F04_SWIZZLE_ENABLE_GFX11(1);
+          else
+             value |= S_008F04_SWIZZLE_ENABLE_GFX6(1);
+diff --git a/src/gallium/drivers/radeonsi/si_clear.c b/src/gallium/drivers/radeonsi/si_clear.c
+index 475146d9aff..20b471141a5 100644
+--- a/src/gallium/drivers/radeonsi/si_clear.c
++++ b/src/gallium/drivers/radeonsi/si_clear.c
+@@ -618,8 +618,9 @@ static void si_fast_clear(struct si_context *sctx, unsigned *buffers,
+             fmask_decompress_needed = true;
+          }
+       } else {
+-         /* No CMASK on GFX11. */
+-         if (sctx->gfx_level >= GFX11)
++         /* No CMASK on GFX11, nor on the Samsung Xclipse 920, whose texture unit cannot read CMASK
++          * fast clears. */
++         if (sctx->gfx_level >= GFX11 || sctx->screen->info.gfx11_shader_core)
+             continue;
+ 
+          if (level > 0)
+diff --git a/src/gallium/drivers/radeonsi/si_descriptors.c b/src/gallium/drivers/radeonsi/si_descriptors.c
+index 6078991a975..2dc9bc9e16e 100644
+--- a/src/gallium/drivers/radeonsi/si_descriptors.c
++++ b/src/gallium/drivers/radeonsi/si_descriptors.c
+@@ -1004,7 +1004,7 @@ static void si_init_buffer_resources(struct si_context *sctx,
+    for (unsigned i = 0; i < num_buffers; i++) {
+       uint32_t *desc = descs->list + i * 4;
+ 
+-      ac_set_buf_desc_word3(sctx->gfx_level, &buffer_state, &desc[3]);
++      ac_set_buf_desc_word3(sctx->screen->info.desc_gfx_level, &buffer_state, &desc[3]);
+    }
+ }
+ 
+@@ -1127,7 +1127,7 @@ static void si_set_constant_buffer(struct si_context *sctx, struct si_buffer_res
+       uint32_t *desc = descs->list + slot * 4;
+       if (sctx->gfx_level >= GFX13) {
+          uint64_t va = si_resource(buffer)->gpu_address + buffer_offset;
+-         ac_build_raw_buffer_descriptor(sctx->gfx_level, sctx->screen->info.compiler_info.has_desc_resource_level,
++         ac_build_raw_buffer_descriptor(sctx->screen->info.desc_gfx_level, sctx->screen->info.compiler_info.has_desc_resource_level,
+                                         va, input->buffer_size, desc);
+       } else {
+          si_set_buf_desc_address(si_resource(buffer), buffer_offset, desc);
+@@ -1300,7 +1300,7 @@ static void si_set_shader_buffer(struct si_context *sctx, struct si_buffer_resou
+ 
+    if (sctx->gfx_level >= GFX13) {
+       uint64_t va = buf->gpu_address + sbuffer->buffer_offset;
+-      ac_build_raw_buffer_descriptor(sctx->gfx_level, sctx->screen->info.compiler_info.has_desc_resource_level,
++      ac_build_raw_buffer_descriptor(sctx->screen->info.desc_gfx_level, sctx->screen->info.compiler_info.has_desc_resource_level,
+                                      va, sbuffer->buffer_size, desc);
+    } else {
+       si_set_buf_desc_address(buf, sbuffer->buffer_offset, desc);
+@@ -1478,7 +1478,7 @@ void si_set_ring_buffer(struct si_context *sctx, uint slot, struct pipe_resource
+          .add_tid = add_tid,
+       };
+ 
+-      ac_build_buffer_descriptor(sctx->gfx_level, &buffer_state, desc);
++      ac_build_buffer_descriptor(sctx->screen->info.desc_gfx_level, &buffer_state, desc);
+ 
+       pipe_resource_reference(&buffers->buffers[slot], buffer);
+       radeon_add_to_buffer_list(sctx, &sctx->gfx_cs, si_resource(buffer),
+diff --git a/src/gallium/drivers/radeonsi/si_get.c b/src/gallium/drivers/radeonsi/si_get.c
+index 8b1364a89a8..0e5f289a7b8 100644
+--- a/src/gallium/drivers/radeonsi/si_get.c
++++ b/src/gallium/drivers/radeonsi/si_get.c
+@@ -166,7 +166,9 @@ void si_init_screen_caps(struct si_screen *sscreen)
+       : PIPE_DEVICE_TYPE_INTEGRATED_GPU;
+    caps->vendor_id = ATI_VENDOR_ID;
+    caps->device_id = sscreen->info.pci_id;
+-   caps->video_memory = sscreen->info.vram_size_kb >> 10;
++   /* Without VRAM (Samsung Xclipse 920) all memory is GTT. */
++   caps->video_memory = (sscreen->info.vram_size_kb ? sscreen->info.vram_size_kb
++                                                    : sscreen->info.gart_size_kb) >> 10;
+    caps->pci_group = sscreen->info.pci.domain;
+    caps->pci_bus = sscreen->info.pci.bus;
+    caps->pci_device = sscreen->info.pci.dev;
+diff --git a/src/gallium/drivers/radeonsi/si_pipe.c b/src/gallium/drivers/radeonsi/si_pipe.c
+index c47b064931a..bad0b826fa2 100644
+--- a/src/gallium/drivers/radeonsi/si_pipe.c
++++ b/src/gallium/drivers/radeonsi/si_pipe.c
+@@ -231,6 +231,11 @@ static struct pipe_screen *radeonsi_screen_create_impl(struct radeon_winsys *ws,
+ 
+    sscreen->debug_flags = debug_flags;
+ 
++   /* Samsung Xclipse 920: its texture unit does MSAA the GFX11 way (no FMASK), back-to-back NGG
++    * culling draws hang, and DCC is not brought up yet. */
++   if (sscreen->info.gfx11_shader_core)
++      sscreen->debug_flags |= DBG(NO_FMASK) | DBG(NO_NGG_CULLING) | DBG(NO_DCC);
++
+    if ((sscreen->debug_flags & DBG(TMZ)) &&
+        !sscreen->info.has_tmz_support) {
+       fprintf(stderr, "radeonsi: requesting TMZ features but TMZ is not supported\n");
+diff --git a/src/gallium/drivers/radeonsi/si_query.c b/src/gallium/drivers/radeonsi/si_query.c
+index 7973914d3eb..aec651b95c9 100644
+--- a/src/gallium/drivers/radeonsi/si_query.c
++++ b/src/gallium/drivers/radeonsi/si_query.c
+@@ -800,7 +800,8 @@ static void si_query_hw_do_emit_start(struct si_context *sctx, struct si_query_h
+          radeon_emit(PKT3(PKT3_EVENT_WRITE_ZPASS, 1, 0));
+       } else {
+          radeon_emit(PKT3(PKT3_EVENT_WRITE, 2, 0));
+-         if (sctx->gfx_level >= GFX11)
++         /* The Samsung Xclipse 920 DB ignores ZPASS_DONE and counts the GFX11 way. */
++         if (sctx->gfx_level >= GFX11 || sctx->screen->info.gfx11_shader_core)
+             radeon_emit(EVENT_TYPE(V_028A90_PIXEL_PIPE_STAT_DUMP) | EVENT_INDEX(1));
+          else
+             radeon_emit(EVENT_TYPE(V_028A90_ZPASS_DONE) | EVENT_INDEX(1));
+@@ -949,7 +950,8 @@ static void si_query_hw_do_emit_stop(struct si_context *sctx, struct si_query_hw
+          radeon_emit(PKT3(PKT3_EVENT_WRITE_ZPASS, 1, 0));
+       } else {
+          radeon_emit(PKT3(PKT3_EVENT_WRITE, 2, 0));
+-         if (sctx->gfx_level >= GFX11)
++         /* The Samsung Xclipse 920 DB ignores ZPASS_DONE and counts the GFX11 way. */
++         if (sctx->gfx_level >= GFX11 || sctx->screen->info.gfx11_shader_core)
+             radeon_emit(EVENT_TYPE(V_028A90_PIXEL_PIPE_STAT_DUMP) | EVENT_INDEX(1));
+          else
+             radeon_emit(EVENT_TYPE(V_028A90_ZPASS_DONE) | EVENT_INDEX(1));
+diff --git a/src/gallium/drivers/radeonsi/si_state.c b/src/gallium/drivers/radeonsi/si_state.c
+index babeeb9bfa0..ee624572ffd 100644
+--- a/src/gallium/drivers/radeonsi/si_state.c
++++ b/src/gallium/drivers/radeonsi/si_state.c
+@@ -115,7 +115,7 @@ static void si_emit_cb_render_state(struct si_context *sctx, unsigned index)
+       /* If there are no color outputs, the first color export is
+        * always enabled as 32_R, so also set this to enable RB+.
+        */
+-      if (!sx_ps_downconvert)
++      if (!sx_ps_downconvert && !sctx->screen->info.gfx11_shader_core)
+          sx_ps_downconvert = V_028754_SX_RT_EXPORT_32_R;
+    }
+ 
+@@ -532,7 +532,9 @@ static void *si_create_blend_state_mode(struct pipe_context *ctx,
+       /* Disable RB+ blend optimizations for dual source blending.
+        * Vulkan does this.
+        */
+-      if (blend->dual_src_blend) {
++      /* Samsung Xclipse 920: always. With the optimisation hints its CB skips destination reads
++       * and colour writes do not land. */
++      if (blend->dual_src_blend || sctx->screen->info.gfx11_shader_core) {
+          for (int i = 0; i < num_shader_outputs; i++) {
+             sx_mrt_blend_opt[i] = S_028760_COLOR_COMB_FCN(V_028760_OPT_COMB_NONE) |
+                                   S_028760_ALPHA_COMB_FCN(V_028760_OPT_COMB_NONE);
+@@ -1789,8 +1791,9 @@ static void si_emit_db_render_state(struct si_context *sctx, unsigned index)
+          db_count_control |= S_028004_DISABLE_CONSERVATIVE_ZPASS_COUNTS(1);
+    }
+ 
+-   /* This should always be set on GFX11. */
+-   if (sctx->gfx_level >= GFX11)
++   /* This should always be set on GFX11, and on the Samsung Xclipse 920, which counts the GFX11
++    * way. */
++   if (sctx->gfx_level >= GFX11 || sctx->screen->info.gfx11_shader_core)
+       db_count_control |= S_028004_DISABLE_CONSERVATIVE_ZPASS_COUNTS(1);
+ 
+    db_shader_control |= sctx->ps_db_shader_control;
+@@ -2044,8 +2047,14 @@ static bool si_is_sampler_format_supported(struct pipe_screen *screen, enum pipe
+        desc->channel[0].size == 64)
+       return false;
+ 
++   /* The Samsung Xclipse 920 texture unit decodes BC1-BC3 but not BC4-BC7; st/mesa then decodes
++    * RGTC and BPTC at upload. */
++   if (sscreen->info.gfx11_shader_core &&
++       (desc->layout == UTIL_FORMAT_LAYOUT_RGTC || desc->layout == UTIL_FORMAT_LAYOUT_BPTC))
++      return false;
++
+    if (sscreen->info.gfx_level >= GFX10) {
+-      const struct gfx10_format *fmt = &ac_get_gfx10_format_table(sscreen->info.gfx_level)[format];
++      const struct gfx10_format *fmt = &ac_get_gfx10_format_table(sscreen->info.desc_gfx_level)[format];
+       if (!fmt->img_format || fmt->buffers_only)
+          return false;
+       return true;
+@@ -2153,8 +2162,9 @@ static unsigned si_is_vertex_format_supported(struct pipe_screen *screen, enum p
+    }
+ 
+    if (sscreen->info.gfx_level >= GFX10) {
+-      const struct gfx10_format *fmt = &ac_get_gfx10_format_table(sscreen->info.gfx_level)[format];
+-      unsigned first_image_only_format = (sscreen->info.gfx_level >= GFX11 && sscreen->info.gfx_level < GFX13) ? 64 : 128;
++      const struct gfx10_format *fmt = &ac_get_gfx10_format_table(sscreen->info.desc_gfx_level)[format];
++      unsigned first_image_only_format =
++         (sscreen->info.desc_gfx_level >= GFX11 && sscreen->info.desc_gfx_level < GFX13) ? 64 : 128;
+ 
+       if (!fmt->img_format || fmt->img_format >= first_image_only_format)
+          return 0;
+@@ -2229,7 +2239,8 @@ bool si_is_format_supported(struct pipe_screen *screen, enum pipe_format format,
+        * EQAA also uses max 8 samples because our FMASK fetches only load 32 bits and
+        * would need to be changed to 64 bits for 16 samples.
+        */
+-      const unsigned max_samples = 8;
++      /* Samsung Xclipse 920: 8x MSAA resolves garbage; its vendor driver exposes up to 4x. */
++      const unsigned max_samples = sscreen->info.gfx11_shader_core ? 4 : 8;
+ 
+       /* MSAA support without framebuffer attachments. */
+       if (format == PIPE_FORMAT_NONE && sample_count <= max_samples)
+@@ -3555,7 +3566,7 @@ void si_make_buffer_descriptor(struct si_screen *screen, struct si_resource *buf
+       .has_desc_resource_level = screen->info.compiler_info.has_desc_resource_level,
+    };
+ 
+-   ac_build_buffer_descriptor(screen->info.gfx_level, &buffer_state, &state[0]);
++   ac_build_buffer_descriptor(screen->info.desc_gfx_level, &buffer_state, &state[0]);
+    if (screen->info.gfx_level >= GFX13)
+       ac_set_buf_desc_word4(screen->info.gfx_level, &buffer_state, &state[4]);
+ }
+@@ -3640,7 +3651,7 @@ static void cdna_emu_make_image_descriptor(struct si_screen *screen, struct si_t
+       .has_desc_resource_level = screen->info.compiler_info.has_desc_resource_level,
+    };
+ 
+-   ac_build_buffer_descriptor(screen->info.gfx_level, &buffer_state, &state[0]);
++   ac_build_buffer_descriptor(screen->info.desc_gfx_level, &buffer_state, &state[0]);
+ 
+    /* Additional fields used by image opcode emulation. */
+    state[4] = width | (height << 16);
+@@ -4492,7 +4503,7 @@ static void *si_create_vertex_elements(struct pipe_context *ctx, unsigned count,
+       if (sscreen->info.gfx_level >= GFX13)
+          ac_set_buf_desc_word4(sscreen->info.gfx_level, &buffer_state, &v->elem[i].rsrc_word3);
+       else
+-         ac_set_buf_desc_word3(sscreen->info.gfx_level, &buffer_state, &v->elem[i].rsrc_word3);
++         ac_set_buf_desc_word3(sscreen->info.desc_gfx_level, &buffer_state, &v->elem[i].rsrc_word3);
+    }
+ 
+    if (v->instance_divisor_is_fetched) {
+@@ -4873,9 +4884,12 @@ static void si_init_graphics_preamble_state(struct si_context *sctx,
+ 
+    const struct ac_preamble_state preamble_state = {
+       .border_color_va = border_color_va,
+-      .gfx10.cache_cb_gl2 = sctx->gfx_level >= GFX10 && sscreen->options.cache_cb_gl2,
++      /* Samsung Xclipse 920: the kernel's clear-state policy (no CB/DB caching in GL2), as RADV. */
++      .gfx10.cache_cb_gl2 = sctx->gfx_level >= GFX10 && sscreen->options.cache_cb_gl2 &&
++                            !sscreen->info.gfx11_shader_core,
+       .gfx10.cache_db_gl2 = sctx->gfx_level >= GFX10 && sscreen->options.cache_db_gl2 &&
+-                            !is_process_name_param("GpuTest", "fur"),
++                            !is_process_name_param("GpuTest", "fur") &&
++                            !sscreen->info.gfx11_shader_core,
+    };
+ 
+    ac_init_graphics_preamble_state(&preamble_state, &pm4->base);
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+index 952e6fab70f..f21bfe20338 100644
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+@@ -636,6 +636,14 @@ static struct amdgpu_winsys_bo *amdgpu_create_bo(struct amdgpu_winsys *aws,
+    request.alloc_size = size;
+    request.phys_alignment = alignment;
+ 
++   /* A GPU without VRAM (Samsung Xclipse 920): place VRAM requests in GTT, mapped write-combined
++    * as a VRAM buffer would be. With a cached CPU mapping the GPU's instruction fetch does not see
++    * shader code written with memcpy(). */
++   if (!aws->info.vram_size_kb && (initial_domain & RADEON_DOMAIN_VRAM)) {
++      initial_domain = (initial_domain & ~RADEON_DOMAIN_VRAM) | RADEON_DOMAIN_GTT;
++      flags |= RADEON_FLAG_GTT_WC;
++   }
++
+    if (initial_domain & RADEON_DOMAIN_VRAM) {
+       request.preferred_heap |= AMDGPU_GEM_DOMAIN_VRAM;
+ 
+-- 
+2.56.1
+

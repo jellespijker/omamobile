@@ -1,0 +1,62 @@
+From c1f57ee3fbfb45396d1b359e6ebd9fc2b0d98e34 Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Fri, 4 Dec 2026 18:13:22 +0100
+Subject: [PATCH 09/11] amd: write GE_PC_ALLOC 0 without oversubscription on
+ the Xclipse 920
+
+Without late alloc (scratch, or few CUs per shader array) the driver
+wrote NUM_PC_LINES(0 - 1) with OVERSUB_EN clear, which fills the field.
+Both Xclipse user-space forks write 0 in that case on this chip (RADV in
+its legacy and NGG paths, radeonsi in its NGG path). Do the same on the
+920 only; other GPUs keep the upstream value.
+
+From JimVulkan/radv-xclipse and radeonsi-xclipse (MIT).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/amd/vulkan/radv_shader_graphics.c                 | 6 ++++++
+ src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp | 4 ++++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/src/amd/vulkan/radv_shader_graphics.c b/src/amd/vulkan/radv_shader_graphics.c
+index 6bf7dd4fa2f..089262d98a0 100644
+--- a/src/amd/vulkan/radv_shader_graphics.c
++++ b/src/amd/vulkan/radv_shader_graphics.c
+@@ -270,6 +270,9 @@ radv_precompute_registers_hw_vs(struct radv_device *device, struct radv_shader *
+          const uint32_t oversub_pc_lines = late_alloc_wave64 ? pdev->info.pc_lines / 4 : 0;
+ 
+          regs->ge_pc_alloc = S_030980_OVERSUB_EN(oversub_pc_lines > 0) | S_030980_NUM_PC_LINES(oversub_pc_lines - 1);
++         /* Samsung Xclipse 920: write 0 without oversubscription, not NUM_PC_LINES(-1). */
++         if (!oversub_pc_lines && pdev->info.gfx11_shader_core)
++            regs->ge_pc_alloc = 0;
+ 
+          /* Required programming for tessellation (legacy GS only). */
+          if (shader->info.stage == MESA_SHADER_TESS_EVAL) {
+@@ -418,6 +421,9 @@ radv_precompute_registers_hw_ngg(struct radv_device *device, struct radv_shader
+       }
+ 
+       regs->ge_pc_alloc = S_030980_OVERSUB_EN(oversub_pc_lines > 0) | S_030980_NUM_PC_LINES(oversub_pc_lines - 1);
++      /* Samsung Xclipse 920: write 0 without oversubscription, not NUM_PC_LINES(-1). */
++      if (!oversub_pc_lines && pdev->info.gfx11_shader_core)
++         regs->ge_pc_alloc = 0;
+    }
+ 
+    unsigned idx_format = V_028708_SPI_SHADER_1COMP;
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp b/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
+index 7017dd21bd3..330c8a3fc4e 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
++++ b/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
+@@ -1245,6 +1245,10 @@ static void gfx10_shader_ngg(struct si_screen *sscreen, struct si_shader *shader
+       oversub_pc_lines = late_alloc_wave64 ? (sscreen->info.pc_lines / 4) * oversub_pc_factor : 0;
+       shader->ngg.ge_pc_alloc = S_030980_OVERSUB_EN(oversub_pc_lines > 0) |
+                                 S_030980_NUM_PC_LINES(oversub_pc_lines - 1);
++      /* Samsung Xclipse 920: without oversubscription write 0 rather than NUM_PC_LINES(-1),
++       * which fills the field (both Xclipse forks do this). */
++      if (!oversub_pc_lines && sscreen->info.gfx11_shader_core)
++         shader->ngg.ge_pc_alloc = 0;
+       shader->ngg.vgt_primitiveid_en |= S_028A84_PRIMITIVEID_EN(es_enable_prim_id);
+       shader->ngg.spi_shader_pgm_rsrc3_gs =
+          ac_apply_cu_en(S_00B21C_CU_EN(cu_mask) |
+-- 
+2.56.1
+

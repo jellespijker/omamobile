@@ -1,0 +1,107 @@
+From f21e7dfc5dc54288711f700599b7aca28269b4da Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Fri, 4 Dec 2026 13:22:52 +0100
+Subject: [PATCH 01/11] amd: support amdgpu GPUs on a platform bus
+
+An SoC GPU that the amdgpu kernel driver probes as a platform device
+(the Samsung Xclipse 920 in the Exynos 2200) has no PCI address, and
+libdrm reports it with bustype DRM_BUS_PLATFORM.
+
+ac_drm_query_pci_bus_info() read devinfo->businfo.pci without checking
+the bus type; businfo is a union, so on a platform device it returned
+bytes of the device name. Report address 0 instead and mark the device
+as not on PCI.
+
+RADV only created physical devices for PCI devices with the AMD vendor
+id. Also accept platform devices: radv_physical_device_try_create()
+already refuses any device whose kernel driver is not amdgpu. Do not
+expose VK_EXT_pci_bus_info for such a device.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/amd/common/ac_gpu_info.h          |  2 ++
+ src/amd/common/ac_linux_drm.c         | 20 ++++++++++++++++----
+ src/amd/vulkan/radv_physical_device.c |  9 +++++++--
+ 3 files changed, 25 insertions(+), 6 deletions(-)
+
+diff --git a/src/amd/common/ac_gpu_info.h b/src/amd/common/ac_gpu_info.h
+index a9ae92dfdd8..d9ac01b4d8f 100644
+--- a/src/amd/common/ac_gpu_info.h
++++ b/src/amd/common/ac_gpu_info.h
+@@ -269,6 +269,8 @@ struct radeon_info {
+       uint32_t dev;
+       uint32_t func;
+       bool valid;
++      /* Not on a PCI bus (an SoC GPU probed as a platform device): the address above is 0. */
++      bool is_platform;
+    } pci;
+ 
+    uint32_t pci_id;
+diff --git a/src/amd/common/ac_linux_drm.c b/src/amd/common/ac_linux_drm.c
+index 21fb2c9e4e3..cc920d60d0c 100644
+--- a/src/amd/common/ac_linux_drm.c
++++ b/src/amd/common/ac_linux_drm.c
+@@ -1105,10 +1105,22 @@ int ac_drm_query_pci_bus_info(ac_drm_device *dev, struct radeon_info *info)
+          fprintf(stderr, "amdgpu: drmGetDevice2 failed.\n");
+          return -1;
+       }
+-      info->pci.domain = devinfo->businfo.pci->domain;
+-      info->pci.bus = devinfo->businfo.pci->bus;
+-      info->pci.dev = devinfo->businfo.pci->dev;
+-      info->pci.func = devinfo->businfo.pci->func;
++      if (devinfo->bustype == DRM_BUS_PCI) {
++         info->pci.domain = devinfo->businfo.pci->domain;
++         info->pci.bus = devinfo->businfo.pci->bus;
++         info->pci.dev = devinfo->businfo.pci->dev;
++         info->pci.func = devinfo->businfo.pci->func;
++         info->pci.is_platform = false;
++      } else {
++         /* An amdgpu GPU on a platform bus (an SoC GPU such as the Samsung Xclipse 920) has no
++          * PCI address. businfo is a union: reading it as PCI would return bytes of the platform
++          * device's name. Report address 0, which is unique on such a system. */
++         info->pci.domain = 0;
++         info->pci.bus = 0;
++         info->pci.dev = 0;
++         info->pci.func = 0;
++         info->pci.is_platform = true;
++      }
+ 
+       drmFreeDevice(&devinfo);
+    }
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 2128ce1e220..da02e66a1b3 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -909,7 +909,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .EXT_mutable_descriptor_type = true, /* Trivial promotion from VALVE. */
+       .EXT_nested_command_buffer = true,
+       .EXT_non_seamless_cube_map = true,
+-      .EXT_pci_bus_info = true,
++      .EXT_pci_bus_info = !pdev->info.pci.is_platform,
+ #ifndef _WIN32
+       .EXT_physical_device_drm = true,
+ #endif
+@@ -2901,7 +2901,8 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    struct stat primary_stat = {0}, render_stat = {0};
+ 
+    pdev->available_nodes = drm_device->available_nodes;
+-   pdev->bus_info = *drm_device->businfo.pci;
++   if (drm_device->bustype == DRM_BUS_PCI)
++      pdev->bus_info = *drm_device->businfo.pci;
+ 
+    if ((drm_device->available_nodes & (1 << DRM_NODE_PRIMARY)) &&
+        stat(drm_device->nodes[DRM_NODE_PRIMARY], &primary_stat) != 0) {
+@@ -3004,6 +3005,10 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
+ 
+    supported_device |= device->bustype == DRM_BUS_PCI && device->deviceinfo.pci->vendor_id == ATI_VENDOR_ID;
+ 
++   /* SoC GPUs driven by amdgpu as a platform device (Samsung Xclipse 920). The kernel driver name
++    * is checked in radv_physical_device_try_create, so other platform DRM devices are refused. */
++   supported_device |= device->bustype == DRM_BUS_PLATFORM;
++
+    if (!supported_device)
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
+ 
+-- 
+2.56.1
+
