@@ -1,0 +1,187 @@
+From ecfa0c14bd02f98b8a98739d9b99df11608df632 Mon Sep 17 00:00:00 2001
+From: Jelle Spijker <spijker.jelle@gmail.com>
+Date: Sun, 6 Dec 2026 19:27:30 +0100
+Subject: [PATCH] software_isp: Take the output buffers from the system heap
+
+The software ISP allocated its output buffers from the first dma-buf
+provider it could open, which is the CMA heap when one is accessible.
+Its output is written by the CPU or the GPU and never needs physically
+contiguous memory, but the CMA area is shared with the capture device,
+whose raw frames do. On the Samsung Galaxy S22 a 50 MP still (8160x6120)
+needs four raw frames of 63 MB in CMA beside four output buffers of 150
+to 200 MB each, about a gigabyte where some 355 MB of CMA is free, and
+the allocation failed.
+
+Allocate the output buffers from the system heap, falling back to CMA
+and udmabuf only where the system heap cannot be opened. The GPU
+debayer imports them into EGL as dma-bufs, which a GPU behind an IOMMU
+(and Mesa's software rasteriser, which maps them) takes from scattered
+pages as well.
+
+Recognise /dev/dma_heap/default_cma_region as a CMA heap: newer kernels
+name the default CMA area's heap so and keep "linux,cma" or "reserved"
+only as a legacy alias.
+
+Give processed streams whose frames are larger than 128 MB two buffers
+instead of four in the simple pipeline handler, which is enough for a
+still capture. The cap is undone when the size shrinks again, so a
+configuration generated at the sensor's full size and then set to a
+preview size keeps four buffers.
+---
+ .../internal/software_isp/software_isp.h      |  2 +-
+ src/libcamera/dma_buf_allocator.cpp           |  5 ++-
+ src/libcamera/pipeline/simple/simple.cpp      | 45 ++++++++++++++++++-
+ src/libcamera/software_isp/software_isp.cpp   | 21 ++++++---
+ 4 files changed, 63 insertions(+), 10 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index a92dff8..1410fca 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -103,7 +103,7 @@ private:
+ 	Thread ispWorkerThread_;
+ 	SharedMemObject<DebayerParams> sharedParams_;
+ 	DebayerParams debayerParams_;
+-	DmaBufAllocator dmaHeap_;
++	std::unique_ptr<DmaBufAllocator> dmaHeap_;
+ 	bool ccmEnabled_;
+ 	/* The camera's controls, which depend on the configured sensor mode */
+ 	ControlInfoMap *ipaControls_ = nullptr;
+diff --git a/src/libcamera/dma_buf_allocator.cpp b/src/libcamera/dma_buf_allocator.cpp
+index d8c62dd..36f752e 100644
+--- a/src/libcamera/dma_buf_allocator.cpp
++++ b/src/libcamera/dma_buf_allocator.cpp
+@@ -40,13 +40,16 @@ struct DmaBufAllocatorInfo {
+ };
+ #endif
+ 
+-static constexpr std::array<DmaBufAllocatorInfo, 4> providerInfos = { {
++static constexpr std::array<DmaBufAllocatorInfo, 5> providerInfos = { {
+ 	/*
+ 	 * /dev/dma_heap/linux,cma is the CMA dma-heap. When the cma heap size is
+ 	 * specified on the kernel command line, this gets renamed to "reserved".
++	 * Newer kernels name the default CMA area's heap "default_cma_region"
++	 * and keep one of the older names only as a legacy alias.
+ 	 */
+ 	{ DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap, "/dev/dma_heap/linux,cma" },
+ 	{ DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap, "/dev/dma_heap/reserved" },
++	{ DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap, "/dev/dma_heap/default_cma_region" },
+ 	{ DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap, "/dev/dma_heap/system" },
+ 	{ DmaBufAllocator::DmaBufAllocatorFlag::UDmaBuf, "/dev/udmabuf" },
+ } };
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index bfadaf9..272fb8c 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -400,6 +400,12 @@ public:
+ private:
+ 	static constexpr unsigned int kNumBuffersDefault = 4;
+ 	static constexpr unsigned int kNumBuffersMax = 32;
++	/*
++	 * Processed frames larger than this (a 50 MP still is 150 to 200 MB)
++	 * get at most kNumBuffersLarge buffers.
++	 */
++	static constexpr unsigned int kLargeFrameSize = 128 << 20;
++	static constexpr unsigned int kNumBuffersLarge = 2;
+ 
+ 	/*
+ 	 * The SimpleCameraData instance is guaranteed to be valid as long as
+@@ -412,6 +418,12 @@ private:
+ 	const SimpleCameraData::Configuration *pipeConfig_;
+ 	bool needConversion_;
+ 	Transform combinedTransform_;
++	/*
++	 * Per stream, the buffer count a large frame size capped to
++	 * kNumBuffersLarge (0 when not capped), restored when the size
++	 * shrinks again.
++	 */
++	std::vector<unsigned int> uncappedBufferCounts_;
+ };
+ 
+ class SimplePipelineHandler : public PipelineHandler
+@@ -1416,11 +1428,40 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 		}
+ 
+ 		const unsigned int bufferCount = cfg.bufferCount;
+-		if (!bufferCount)
++
++		/*
++		 * Undo an earlier cap for a large frame (see below) when the
++		 * frame got smaller, so a configuration generated at the
++		 * sensor's full size does not keep two buffers for a preview.
++		 */
++		uncappedBufferCounts_.resize(config_.size());
++		unsigned int &uncapped = uncappedBufferCounts_[i];
++		const bool large = needConversion_ && !raw &&
++				   cfg.frameSize > kLargeFrameSize;
++		if (!large) {
++			if (uncapped && cfg.bufferCount == kNumBuffersLarge)
++				cfg.bufferCount = uncapped;
++			uncapped = 0;
++		} else if (cfg.bufferCount != kNumBuffersLarge) {
++			uncapped = 0;
++		}
++
++		if (!cfg.bufferCount)
+ 			cfg.bufferCount = kNumBuffersDefault;
+-		else if (bufferCount > kNumBuffersMax)
++		else if (cfg.bufferCount > kNumBuffersMax)
+ 			cfg.bufferCount = kNumBuffersMax;
+ 
++		/*
++		 * The converter's or software ISP's output buffers come on top
++		 * of the capture device's internal buffers: at a 50 MP
++		 * sensor's full resolution four of them take most of a
++		 * gigabyte. Two are enough for a still capture.
++		 */
++		if (large && cfg.bufferCount > kNumBuffersLarge) {
++			uncapped = cfg.bufferCount;
++			cfg.bufferCount = kNumBuffersLarge;
++		}
++
+ 		if (cfg.bufferCount != bufferCount) {
+ 			LOG(SimplePipeline, Debug)
+ 				<< "Adjusting bufferCount from " << bufferCount
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 2041dac..340ec6b 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -83,12 +83,21 @@ LOG_DEFINE_CATEGORY(SoftwareIsp)
+  */
+ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 			 ControlInfoMap *ipaControls)
+-	: ispWorkerThread_("SWIspWorker"),
+-	  dmaHeap_(DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap |
+-		   DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap |
+-		   DmaBufAllocator::DmaBufAllocatorFlag::UDmaBuf)
++	: ispWorkerThread_("SWIspWorker")
+ {
+-	if (!dmaHeap_.isValid()) {
++	/*
++	 * The output buffers are written by the CPU or the GPU, never by a
++	 * device that needs physically contiguous memory, so take them from
++	 * the system heap and leave the CMA area to the capture device. At
++	 * 50 MP an output buffer is 150 to 200 MB, more than the CMA area
++	 * holds beside the raw frames. Fall back to CMA or udmabuf where the
++	 * system heap is missing or not accessible.
++	 */
++	dmaHeap_ = std::make_unique<DmaBufAllocator>(DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap);
++	if (!dmaHeap_->isValid())
++		dmaHeap_ = std::make_unique<DmaBufAllocator>(DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap |
++							     DmaBufAllocator::DmaBufAllocatorFlag::UDmaBuf);
++	if (!dmaHeap_->isValid()) {
+ 		LOG(SoftwareIsp, Error) << "Failed to create DmaBufAllocator object";
+ 		return;
+ 	}
+@@ -343,7 +352,7 @@ int SoftwareIsp::exportBuffers(const Stream *stream, unsigned int count,
+ 	if (stream == nullptr)
+ 		return -EINVAL;
+ 
+-	return dmaHeap_.exportBuffers(count, { debayer_->frameSize() }, buffers);
++	return dmaHeap_->exportBuffers(count, { debayer_->frameSize() }, buffers);
+ }
+ 
+ /**
+-- 
+2.56.1
+
