@@ -831,3 +831,13 @@ worktree `~/omamobile-kernel/wt/camera-50mp`, out
   userspace: the soft ISP's output from the system heap (it needs no
   contiguous memory; the GPU imports it), or a larger CMA (`cma=` in the
   bootargs; it has to stay below 4 GiB for the WDMA).
+
+### C8.1 Build
+
+- camera/50mp (585836e85 on camera/modes): `7.3.0-rc6-omamobile-push1-g585836e8594b`,
+  DTB `out-50mp/arch/arm64/boot/dts/exynos/exynos2200-r0s-camera-af.dtb`,
+  modules `out-50mp/modules-7.3.0-rc6-omamobile-push1-g585836e8594b.tar.zst`.
+- camera/50mp-clean (2e943cfd0 = r0s/clean 1e4fc1f96 + the two commits,
+  cherry-picked without conflicts; s5kgn3.c, its binding and the
+  camera-af dtsi identical to camera/50mp): build into `out-50mp-clean`
+  interrupted (host low on memory) after the kernel step started.
