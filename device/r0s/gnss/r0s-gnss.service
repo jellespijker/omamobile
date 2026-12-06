@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+# Galaxy S22 GNSS: Samsung's gpsd and GNSS HAL in the gnss-r0s vendor chroot,
+# with r0s-gnss-hidl-client writing the HAL's NMEA to a FIFO
+# (device/r0s/GNSS.md). Pulled in by r0s-gnss-nmea.service while something
+# wants positions, or by r0s-gnss-force.service for tests; with neither it
+# is unneeded and systemd stops it at once (StopWhenUnneeded), so never
+# "systemctl start" it on its own. Its stop puts the core back in reset.
+[Unit]
+Description=Galaxy S22 GNSS (Kepler, stock gpsd and HAL)
+StopWhenUnneeded=yes
+ConditionPathExists=/usr/lib/omamobile-vendor/gnss-r0s/root
+
+[Service]
+ExecStartPre=-/usr/bin/modprobe exynos2200-gnss
+# A location session keeps the phone awake for its length.
+ExecStart=/usr/bin/systemd-inhibit --what=sleep --mode=block "--who=Galaxy S22 GNSS" "--why=A location session is running" /usr/lib/omamobile-vendor/omamobile-vendor-chroot gnss-r0s start
+ExecStop=/usr/lib/omamobile-vendor/omamobile-vendor-chroot gnss-r0s stop
+ExecStopPost=-/bin/sh -c 'p=/sys/bus/platform/devices/14c70000.gnss/kepler_power; [ -w "$p" ] && echo off > "$p"; true'
+TimeoutStopSec=15

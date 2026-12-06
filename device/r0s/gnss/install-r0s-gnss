@@ -1,0 +1,39 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# install-r0s-gnss: install the Galaxy S22 GNSS stack from an r0s-gnss bundle
+# directory (made on the computer by tools/r0s-install gnss, from the owner's
+# own stock firmware; device/r0s/GNSS.md) on the phone. Run as root from the
+# bundle directory. It installs files only: nothing is started or enabled.
+#
+#   ./install-r0s-gnss
+#
+# omamobile-gnss provides the runner (omamobile-vendor-chroot), the NMEA
+# bridge, the preload shim, GeoClue's configuration and the agent, and the
+# Location switch; omamobile-r0s-modem puts that switch on this stack and
+# boots the modem processor it needs. This adds only what is the S22's own:
+#   /usr/lib/omamobile-vendor/r0s-gnss-hidl-client      the HAL client
+#   /usr/lib/omamobile-vendor/profiles/gnss-r0s.conf
+#   /usr/lib/omamobile-vendor/gnss-r0s/{root,props.conf} the stock image (local only)
+#   /etc/systemd/system/r0s-gnss{,-force,-nmea}.service, r0s-gnss-nmea.socket
+#   /usr/local/bin/r0s-gnss-wait-fix
+# Use the Location switch (omamobile-gnss on/off) day to day; r0s-gnss-force
+# is for tests, and r0s-gnss-nmea.socket stays disabled (the switch's socket
+# listens on the same path).
+set -euo pipefail
+[[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
+cd "$(dirname "$0")"
+L=/usr/lib/omamobile-vendor
+[[ -x $L/omamobile-vendor-chroot && -e $L/omamobile-fp-shim.so ]] ||
+  { echo "install omamobile-gnss first (it has the runner and the shim)" >&2; exit 1; }
+
+install -Dm755 prebuilt/r0s-gnss-hidl-client "$L/r0s-gnss-hidl-client"
+install -Dm644 profiles/gnss-r0s.conf "$L/profiles/gnss-r0s.conf"
+install -Dm644 props.conf "$L/gnss-r0s/props.conf"
+rm -rf "$L/gnss-r0s/root"
+tar -xzf gnss-r0s-image.tar.gz -C "$L/gnss-r0s"
+install -Dm644 r0s-gnss.service r0s-gnss-force.service r0s-gnss-nmea.service r0s-gnss-nmea.socket -t /etc/systemd/system/
+install -Dm755 r0s-gnss-wait-fix /usr/local/bin/r0s-gnss-wait-fix
+mkdir -p /var/lib/omamobile-vendor/gnss-r0s
+systemctl daemon-reload
+"$L/omamobile-vendor-chroot" gnss-r0s check
+echo "installed; nothing started (Location: omamobile-gnss on)"

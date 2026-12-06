@@ -1,0 +1,148 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# extract-r0s-gnss-image: build the read-only Android tree for the
+# omamobile-vendor-chroot profile "gnss-r0s" (Galaxy S22 GNSS) from the
+# phone's own stock system and vendor partitions, mounted on this computer.
+# The r0s counterpart of tools/extract-vendor-chroot (which reads Google
+# factory zips): same output layout, same rule that only what the profile
+# needs is copied and nothing is ever redistributed.
+#
+#   extract-r0s-gnss-image [-s SYSTEM_MNT] [-v VENDOR_MNT] OUTDIR
+#     SYSTEM_MNT  the mounted system image (default /mnt/r0s-system), whose
+#                 root holds system/ (system-as-root)
+#     VENDOR_MNT  the mounted vendor image (default /mnt/r0s-vendor)
+#
+# Output, as the runner expects it (IMAGE=$LIB/gnss-r0s/root):
+#   OUTDIR/root/apex/com.android.runtime/{bin/linker64,lib64/bionic/*}
+#   OUTDIR/root/system/{bin,lib64,etc/vintf,build.prop}
+#     hwservicemanager and servicemanager with their libraries. system_ext's
+#     libraries go into system/lib64, the runner's system search path.
+#   OUTDIR/root/vendor/{bin/hw,lib64,lib64/hw,etc/gnss,etc/vintf,build.prop}
+#     gpsd (with its appended Kepler images), the HIDL GNSS HAL service and
+#     its passthrough implementation. Vendor processes search /vendor/lib64
+#     first, so the VNDK v31 libraries they link (from system_ext's
+#     com.android.vndk.v31 APEX) are copied there too.
+#   OUTDIR/MANIFEST  sha256, mode and path of every file
+#
+# Needs: unzip, debugfs (e2fsprogs), readelf, sha256sum. Run as a user that
+# can read the mounted partitions (vendor's bin/hw is root-only).
+set -euo pipefail
+export PATH=$PATH:/usr/sbin:/sbin
+
+SYS=/mnt/r0s-system
+VEN=/mnt/r0s-vendor
+while getopts s:v: o; do
+  case $o in s) SYS=$OPTARG ;; v) VEN=$OPTARG ;; *) exit 2 ;; esac
+done
+shift $((OPTIND - 1))
+OUT=${1:?usage: extract-r0s-gnss-image [-s SYSTEM] [-v VENDOR] OUTDIR}
+say() { printf 'extract-r0s-gnss-image: %s\n' "$*" >&2; }
+die() { say "error: $*"; exit 1; }
+
+S=$SYS/system
+[[ -d $S/lib64 ]] || die "no system image at $SYS"
+[[ -r $VEN/bin/hw/gpsd ]] || die "cannot read $VEN/bin/hw/gpsd"
+R=$OUT/root
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+rm -rf "$R"
+mkdir -p "$R/system/bin" "$R/system/lib64" "$R/system/etc" "$R/vendor/bin/hw" \
+  "$R/vendor/lib64/hw" "$R/vendor/etc" "$R/apex"
+
+apex_unpack() { # $1 .apex, $2 dest
+  unzip -p "$1" apex_payload.img > "$WORK/payload.img"
+  mkdir -p "$2"
+  debugfs -R "rdump / $2" "$WORK/payload.img" 2>/dev/null || true
+  rm -f "$WORK/payload.img"
+}
+
+say "runtime APEX (linker, bionic)"
+apex_unpack "$S/apex/com.android.runtime.apex" "$WORK/rt"
+mkdir -p "$R/apex/com.android.runtime/bin" "$R/apex/com.android.runtime/lib64/bionic"
+cp "$WORK/rt/bin/linker64" "$R/apex/com.android.runtime/bin/"
+cp "$WORK/rt/lib64/bionic/"{libc.so,libm.so,libdl.so,libdl_android.so} \
+  "$R/apex/com.android.runtime/lib64/bionic/"
+ln -s /apex/com.android.runtime/bin/linker64 "$R/system/bin/linker64"
+for l in libc libm libdl libdl_android; do
+  ln -s "/apex/com.android.runtime/lib64/bionic/$l.so" "$R/system/lib64/$l.so"
+done
+cp "$WORK/rt/lib64/ld-android.so" "$R/system/lib64/" 2>/dev/null || cp "$S/lib64/ld-android.so" "$R/system/lib64/"
+
+say "VNDK v31 APEX"
+apex_unpack "$S/system_ext/apex/com.android.vndk.v31.apex" "$WORK/vndk"
+VNDK=$WORK/vndk/lib64
+
+# Copy the closure of NEEDED libraries of the files given. Without linker
+# namespaces in the chroot, a vendor process searches /vendor/lib64, then
+# /system/lib64; a system process the other way round. So:
+#  - a system process's libraries come from system and system_ext and go
+#    to system/lib64;
+#  - a vendor process's library goes to vendor/lib64 when the vendor
+#    partition or the VNDK v31 APEX has it, except libc++: the system's
+#    newer one stays ABI-compatible and is the one the LL-NDK libraries
+#    (liblog, libandroid_net, ...) from system need, so vendor and system
+#    share it;
+#  - anything else a vendor process needs (the LL-NDK) comes from system,
+#    into system/lib64, with its own closure resolved as a system library.
+declare -A SEEN=()
+closure() { # $1 system|vendor, $2... ELF files
+  local kind=$1; shift
+  local f n d found dst k
+  for f in "$@"; do
+    for n in $(readelf -d "$f" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+      case $n in libc.so|libm.so|libdl.so|libdl_android.so|ld-android.so) continue ;; esac
+      found="" k=system
+      if [[ $kind == vendor ]]; then
+        if [[ -f $VEN/lib64/$n ]]; then found=$VEN/lib64/$n k=vendor
+        elif [[ $n != libc++.so && -f $VNDK/$n ]]; then found=$VNDK/$n k=vendor
+        fi
+      fi
+      if [[ -z $found ]]; then
+        for d in "$S/lib64" "$S/system_ext/lib64"; do
+          if [[ -f $d/$n ]]; then found=$d/$n; break; fi
+        done
+      fi
+      [[ -n $found ]] || die "$n (needed by ${f##*/}) not found"
+      dst=$R/$k/lib64/$n
+      [[ -n ${SEEN[$dst]:-} ]] && continue
+      SEEN["$dst"]=1
+      cp -L "$found" "$dst"
+      closure "$k" "$dst"
+    done
+  done
+}
+
+say "system: hwservicemanager, servicemanager"
+cp -L "$S/system_ext/bin/hwservicemanager" "$R/system/bin/hwservicemanager"
+cp -L "$S/bin/servicemanager" "$R/system/bin/servicemanager"
+closure system "$R/system/bin/hwservicemanager" "$R/system/bin/servicemanager"
+# hwservicemanager (and servicemanager) use the bootstrap linker path
+mkdir -p "$R/system/bin/bootstrap"
+ln -s /apex/com.android.runtime/bin/linker64 "$R/system/bin/bootstrap/linker64"
+cp -r "$S/etc/vintf" "$R/system/etc/vintf"
+mkdir -p "$R/system/system_ext/etc"
+cp -r "$S/system_ext/etc/vintf" "$R/system/system_ext/etc/vintf" 2>/dev/null || true
+cp "$S/build.prop" "$R/system/build.prop" 2>/dev/null || say "system build.prop not readable, skipped (props.conf has what gnss needs)"
+
+say "vendor: gpsd, the GNSS HAL and its implementation"
+cp "$VEN/bin/hw/gpsd" "$VEN/bin/hw/vendor.samsung.hardware.gnss@2.1-service" "$R/vendor/bin/hw/"
+# The service loads android.hardware.gnss@2.1-impl.so through HIDL's
+# passthrough loader (HIDL_FETCH_IGnss); Samsung's extensions come from
+# the vendor.samsung impl.
+cp "$VEN/lib64/hw/android.hardware.gnss@2.1-impl.so" \
+  "$VEN/lib64/hw/vendor.samsung.hardware.gnss@2.1-impl.so" "$R/vendor/lib64/hw/"
+cp -r "$VEN/etc/gnss" "$R/vendor/etc/gnss"
+cp -r "$VEN/etc/vintf" "$R/vendor/etc/vintf"
+cp "$VEN/build.prop" "$R/vendor/build.prop" 2>/dev/null || say "vendor build.prop not readable, skipped"
+closure vendor "$R/vendor/bin/hw/gpsd" \
+  "$R/vendor/bin/hw/vendor.samsung.hardware.gnss@2.1-service" \
+  "$R/vendor/lib64/hw/android.hardware.gnss@2.1-impl.so" \
+  "$R/vendor/lib64/hw/vendor.samsung.hardware.gnss@2.1-impl.so"
+# libvintf, libselinux and friends look for /system_ext, a link on Android
+ln -s /system/system_ext "$R/system_ext"
+chmod 755 "$R"/system/bin/* "$R"/vendor/bin/hw/* 2>/dev/null || true
+
+(cd "$R" && find . -type f -print0 | sort -z | xargs -0 sha256sum |
+  while read -r h p; do printf '%s %s %s\n' "$h" "$(stat -c %a "$p")" "${p#.}"; done) > "$OUT/MANIFEST"
+say "done: $(wc -l < "$OUT/MANIFEST") files in $R"
+echo "These are Samsung's and Google's proprietary binaries from your own phone. Do not redistribute them." >&2
