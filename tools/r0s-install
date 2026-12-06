@@ -1,0 +1,570 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# r0s-install: put Omamobile on a Samsung Galaxy S22 (SM-S901B, r0s), step by
+# step, from this computer. device/r0s/INSTALL.md is the guide; each step
+# below is one section of it, and none runs another by itself.
+#
+#   tools/r0s-install check                  what this computer still needs
+#   tools/r0s-install stock AP_FILE          unpack the owner's own stock AP
+#                                            package (AP_*.tar.md5) into WORK
+#   tools/r0s-install kernel                 build the kernel: bin/omamobile
+#                                            kernel, the GPU pass, modules and
+#                                            the initramfs (DEVICE=r0s)
+#   tools/r0s-install images [--rescue]      pack boot.img and recovery.img
+#                                            (uniLoader shim) from KERNEL_OUT
+#   tools/r0s-install flash                  write them with samloader, phone in
+#                                            Download mode
+#   tools/r0s-install download-mode [--force]
+#                                            send a running phone to Download mode
+#   tools/r0s-install root-image IMAGE       a copy of a root image with the
+#                                            owner's first-boot answers in it
+#   tools/r0s-install write-root IMAGE       write that copy to userdata, phone
+#                                            in the rescue initramfs
+#   tools/r0s-install modules                install KERNEL_OUT's modules on the
+#                                            phone
+#   tools/r0s-install firmware               extract the phone's firmware from
+#                                            the unpacked stock into WORK
+#   tools/r0s-install firmware-push          copy it to the phone
+#   tools/r0s-install gnss                   build the GNSS bundle (stock gpsd and
+#                                            HAL) from the unpacked stock into WORK
+#   tools/r0s-install gnss-push              copy it to the phone and install it
+#   tools/r0s-install packages               build the S22's packages, signed with
+#                                            the local key (tools/local-key-init r0s)
+#   tools/r0s-install repo-push [--trust]    copy out/r0s/repo to the phone's local
+#                                            channel; --trust adds the local key
+#                                            to the phone's pacman keyring
+#
+# Settings (environment):
+#   KERNEL_DIR, KERNEL_OUT   as for bin/omamobile (the kernel tree: branch
+#                            r0s/daily of jellespijker/linux-omamobile)
+#   R0S_DTB                  board file (default exynos2200-r0s-camera-af)
+#   R0S_WORK                 where the owner's stock files and what is extracted
+#                            from them go (default ~/.cache/omamobile/r0s); never
+#                            inside a git work tree
+#   R0S_UNILOADER            a uniLoader checkout (github.com/ivoszbg/uniLoader,
+#                            tested at 974f08b4a27f, configured with
+#                            g0s_defconfig); its code is built, never changed
+#   R0S_SAMLOADER            samloader (samloader-rs 2.2.0 tested; default: on PATH)
+#   R0S_CMDLINE_EXTRA        appended to the DTB's /chosen/bootargs
+#   OMAMOBILE_SSH_KEY        the key tools/phone-ssh uses for root@172.16.42.1
+#
+# Nothing here writes to the phone without saying so first: flash writes boot
+# and recovery, write-root writes userdata, and both ask the owner to type
+# "yes". Samsung's files from the owner's firmware stay in R0S_WORK: never
+# commit, publish or share them.
+set -euo pipefail
+self=$(readlink -f "${BASH_SOURCE[0]}")
+ROOT=$(cd -- "$(dirname -- "$self")/.." && pwd)
+say() { printf '\e[1m==> %s\e[0m\n' "$*"; }
+warn() { printf '\e[33mwarning:\e[0m %s\n' "$*" >&2; }
+die() { printf '\e[31merror:\e[0m %s\n' "$*" >&2; exit 1; }
+
+WORK=${R0S_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/omamobile/r0s}
+STOCK=$WORK/stock
+DTB_NAME=${R0S_DTB:-exynos2200-r0s-camera-af}
+TOOLCHAIN=${OMAMOBILE_TOOLCHAIN:-${XDG_CACHE_HOME:-$HOME/.cache}/omamobile/toolchain}
+UNILOADER=${R0S_UNILOADER:-}
+UNILOADER_TESTED=974f08b4a27f
+SAMLOADER=${R0S_SAMLOADER:-samloader}
+PHONE_SSH=$ROOT/tools/phone-ssh
+DOWNLOAD_USB=04e8:685d     # Samsung, Download mode
+GADGET_USB=1d6b:0104       # the initramfs's and the system's USB gadget
+
+kernel_vars() {
+  local base=$HOME/omamobile-kernel
+  KERNEL_DIR=${KERNEL_DIR:-$base/linux}
+  KERNEL_OUT=${KERNEL_OUT:-$base/out}
+}
+
+# The owner's files are kept out of every repository
+work_dir() {
+  mkdir -p "$WORK"
+  chmod 700 "$WORK"
+  if git -C "$WORK" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    die "R0S_WORK ($WORK) is inside a git work tree: Samsung's files must stay out of repositories"
+  fi
+}
+
+need() { command -v "$1" >/dev/null 2>&1; }
+
+confirm() {
+  local answer
+  printf '%s\nType yes to go on: ' "$1" >&2
+  read -r answer
+  [[ $answer == yes ]] || die "stopped"
+}
+
+# --- Android boot image headers (unpack only; mkbootimg packs) -------------
+# Prints KEY=VALUE lines for the header and writes the sections into DIR.
+bootimg_unpack() {
+  python3 -I - "$1" "$2" <<'PY'
+import os, struct, sys
+img, out = sys.argv[1], sys.argv[2]
+os.makedirs(out, exist_ok=True)
+d = open(img, "rb").read()
+def sect(name, off, size):
+    if size:
+        open(os.path.join(out, name), "wb").write(d[off:off + size])
+def pages(n, page):
+    return (n + page - 1) // page * page
+def osver(v):
+    ver, patch = v >> 11, v & 0x7FF
+    return "%d.%d.%d" % (ver >> 14 & 0x7F, ver >> 7 & 0x7F, ver & 0x7F), "%d-%02d" % ((patch >> 4) + 2000, patch & 0xF)
+magic = d[:8]
+if magic == b"ANDROID!":
+    hv = struct.unpack_from("<I", d, 40)[0]
+    if hv >= 3:
+        ksz, rsz, ov, hsz = struct.unpack_from("<4I", d, 8)
+        page = 4096
+        cmdline = d[44:44 + 1536].rstrip(b"\0").decode()
+        o = pages(hsz, page)
+        sect("kernel", o, ksz); o += pages(ksz, page)
+        sect("ramdisk", o, rsz)
+    else:
+        ksz, kaddr, rsz, raddr, ssz, saddr, taddr, page, hv, ov = struct.unpack_from("<10I", d, 8)
+        board = d[48:64].rstrip(b"\0").decode()
+        cmdline = (d[64:576].rstrip(b"\0") + d[608:1632].rstrip(b"\0")).decode()
+        o = page
+        sect("kernel", o, ksz); o += pages(ksz, page)
+        sect("ramdisk", o, rsz); o += pages(rsz, page)
+        sect("second", o, ssz); o += pages(ssz, page)
+        if hv >= 1:
+            dtbo_sz = struct.unpack_from("<I", d, 1632)[0]
+            sect("recovery_dtbo", o, dtbo_sz); o += pages(dtbo_sz, page)
+        if hv >= 2:
+            dtb_sz = struct.unpack_from("<I", d, 1648)[0]
+            sect("dtb", o, dtb_sz)
+        print("BOARD=%s" % board)
+        print("BASE=0x%08x" % (kaddr - 0x8000))
+    v, p = osver(ov)
+    print("HEADER_VERSION=%d" % hv)
+    print("OS_VERSION=%s" % v)
+    print("OS_PATCH_LEVEL=%s" % p)
+    print("CMDLINE=%s" % cmdline)
+elif magic == b"VNDRBOOT":
+    hv, page, kaddr, raddr, vrsz = struct.unpack_from("<5I", d, 8)
+    hsz = struct.unpack_from("<I", d, 2112)[0]
+    o = pages(hsz, page)
+    sect("vendor_ramdisk", o, vrsz)
+    print("HEADER_VERSION=%d" % hv)
+else:
+    sys.exit("%s: not an Android boot image" % img)
+PY
+}
+
+# --- check -------------------------------------------------------------------
+cmd_check() {
+  local ok=1 t
+  for t in docker python3 lz4 cpio tar simg2img lpunpack fdtput fdtget zstd e2fsck debugfs lsusb; do
+    need "$t" || { warn "missing: $t"; ok=0; }
+  done
+  need aarch64-linux-gnu-gcc || { warn "missing: aarch64-linux-gnu-gcc (uniLoader's build)"; ok=0; }
+  [[ -f $TOOLCHAIN/mkbootimg/mkbootimg.py && -f $TOOLCHAIN/avb/avbtool.py ]] ||
+    { warn "no mkbootimg/avbtool in $TOOLCHAIN: run tools/fetch-toolchain"; ok=0; }
+  if [[ -z $UNILOADER || ! -f $UNILOADER/Makefile ]]; then
+    warn "R0S_UNILOADER is not a uniLoader checkout (git clone https://github.com/ivoszbg/uniLoader; make g0s_defconfig)"; ok=0
+  else
+    local head
+    head=$(git -C "$UNILOADER" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+    [[ $head == "$UNILOADER_TESTED" ]] || warn "uniLoader is at $head; $UNILOADER_TESTED is the tested commit"
+    [[ -f $UNILOADER/.config ]] || { warn "uniLoader is not configured: make -C $UNILOADER g0s_defconfig"; ok=0; }
+  fi
+  need "$SAMLOADER" || { warn "no samloader (R0S_SAMLOADER)"; ok=0; }
+  [[ -f $STOCK/boot/ramdisk && -f $STOCK/recovery/dtb ]] || warn "no unpacked stock firmware yet: tools/r0s-install stock AP_FILE"
+  ((ok)) && say "this computer has what the install needs" || die "install what is missing above"
+}
+
+# --- stock ---------------------------------------------------------------------
+cmd_stock() {
+  local ap=${1:?usage: r0s-install stock AP_*.tar.md5} f
+  [[ -f $ap ]] || die "no file $ap"
+  work_dir
+  mkdir -p "$STOCK/img"
+  say "Unpacking the stock AP package into $STOCK (about 15 GB with super.img)"
+  for f in boot recovery vendor_boot super; do
+    if [[ ! -f $STOCK/img/$f.img ]]; then
+      tar -xOf "$ap" "$f.img.lz4" | lz4 -d -c > "$STOCK/img/$f.img.tmp" || die "$f.img.lz4 is not in $ap"
+      mv "$STOCK/img/$f.img.tmp" "$STOCK/img/$f.img"
+    fi
+  done
+  bootimg_unpack "$STOCK/img/boot.img" "$STOCK/boot" > "$STOCK/boot/header"
+  bootimg_unpack "$STOCK/img/recovery.img" "$STOCK/recovery" > "$STOCK/recovery/header"
+  bootimg_unpack "$STOCK/img/vendor_boot.img" "$STOCK/vendor_boot" > "$STOCK/vendor_boot/header"
+  # super: sparse to raw, then the logical partitions the firmware steps read
+  if [[ ! -f $STOCK/super/vendor.img || ! -f $STOCK/super/system.img ]]; then
+    mkdir -p "$STOCK/super"
+    if [[ $(od -A n -t x1 -N 4 "$STOCK/img/super.img" | tr -d ' \n') == 3aff26ed ]]; then
+      simg2img "$STOCK/img/super.img" "$STOCK/img/super.raw.img"
+      mv "$STOCK/img/super.raw.img" "$STOCK/img/super.img"
+    fi
+    lpunpack -p system -p vendor "$STOCK/img/super.img" "$STOCK/super"
+  fi
+  grep -q '^BOARD=' "$STOCK/recovery/header" || die "the stock recovery.img has no v2 header"
+  cat "$STOCK/recovery/header"
+  say "Stock unpacked. Keep $STOCK/img/{boot,recovery}.img: they are the way back to Android."
+}
+
+# --- kernel ----------------------------------------------------------------------
+cmd_kernel() {
+  kernel_vars
+  [[ -d $KERNEL_DIR ]] || die "no kernel tree at $KERNEL_DIR (git clone -b r0s/daily https://github.com/jellespijker/linux-omamobile)"
+  export DEVICE=r0s KERNEL_DIR KERNEL_OUT
+  say "Pass 1: bin/omamobile kernel (DEVICE=r0s)"
+  "$ROOT/bin/omamobile" kernel
+  # Pass 2: amdgpu for the Xclipse 920 (device/r0s/gpu/kernel-gpu.config) on
+  # top of the configuration pass 1 made, in the same container and clang
+  say "Pass 2: the GPU options (device/r0s/gpu/kernel-gpu.config)"
+  local image clang
+  image=$(sed -n 's/^IMAGE=//p' "$ROOT/omamobile.conf" | tail -1)
+  clang=${CLANG_DIR:-$TOOLCHAIN/clang-r596125}
+  [[ -d $clang ]] || die "no clang at $clang (tools/fetch-toolchain)"
+  docker run --rm --hostname omamobile-build \
+    -v "$KERNEL_DIR:$KERNEL_DIR" -v "$KERNEL_OUT:$KERNEL_OUT" -v "$ROOT:$ROOT:ro" -v "$clang:/opt/omamobile/clang:ro" \
+    -e KBUILD_BUILD_USER=omamobile -e KBUILD_BUILD_HOST=omamobile-build -e KBUILD_BUILD_VERSION=1 -e PYTHONHASHSEED=0 \
+    -e PATH="/opt/omamobile/clang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    -w "$KERNEL_DIR" "${image:-omamobile-build:24.04}" bash -c "
+      set -e
+      scripts/kconfig/merge_config.sh -m -O $KERNEL_OUT $KERNEL_OUT/.config $ROOT/device/r0s/gpu/kernel-gpu.config
+      make ARCH=arm64 LLVM=1 O=$KERNEL_OUT olddefconfig
+      grep -E 'CONFIG_DRM_AMDGPU=|CONFIG_DRM_AMDGPU_PLATFORM=' $KERNEL_OUT/.config
+      make ARCH=arm64 LLVM=1 O=$KERNEL_OUT -j${JOBS:-$(nproc)} Image.gz dtbs modules"
+  "$ROOT/bin/omamobile" modules
+  "$ROOT/bin/omamobile" initramfs
+  [[ -f $KERNEL_OUT/arch/arm64/boot/dts/exynos/$DTB_NAME.dtb ]] || die "no $DTB_NAME.dtb in this build: is $KERNEL_DIR on r0s/daily?"
+  say "Kernel $(cat "$KERNEL_OUT/include/config/kernel.release"), DTB $DTB_NAME"
+}
+
+# --- images ------------------------------------------------------------------------
+cmd_images() {
+  local rescue=0
+  [[ ${1:-} == --rescue ]] && rescue=1
+  kernel_vars
+  local boot=$KERNEL_OUT/arch/arm64/boot dtb=$KERNEL_OUT/arch/arm64/boot/dts/exynos/$DTB_NAME.dtb
+  local rd=$KERNEL_OUT/initramfs.cpio.lz4 out=$KERNEL_OUT/images/r0s
+  [[ -f $boot/Image && -f $dtb ]] || die "no kernel build in $KERNEL_OUT (tools/r0s-install kernel)"
+  [[ -f $rd ]] || die "no initramfs in $KERNEL_OUT (DEVICE=r0s bin/omamobile initramfs)"
+  [[ -f $STOCK/recovery/dtb && -f $STOCK/recovery/recovery_dtbo && -f $STOCK/boot/ramdisk ]] ||
+    die "no unpacked stock boot and recovery (tools/r0s-install stock AP_FILE)"
+  [[ -n $UNILOADER && -f $UNILOADER/.config ]] || die "R0S_UNILOADER: a uniLoader checkout configured with g0s_defconfig"
+  [[ -f $TOOLCHAIN/mkbootimg/mkbootimg.py ]] || die "no mkbootimg (tools/fetch-toolchain)"
+  # The stock header's values, so the bootloader sees what it expects
+  local BOARD OS_VERSION OS_PATCH_LEVEL CMDLINE
+  eval "$(grep -E '^(BOARD|OS_VERSION|OS_PATCH_LEVEL)=' "$STOCK/recovery/header" | sed 's/=\(.*\)/="\1"/')"
+  CMDLINE=$(sed -n 's/^CMDLINE=//p' "$STOCK/recovery/header")
+
+  # The shim is built in a copy, so the checkout stays as it was
+  local tmp
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' RETURN
+  cp -a "$UNILOADER" "$tmp/uniLoader"
+  mkdir -p "$tmp/uniLoader/blob"
+  cp "$boot/Image" "$tmp/uniLoader/blob/Image"
+  cp "$dtb" "$tmp/uniLoader/blob/dtb"
+  cp "$rd" "$tmp/uniLoader/blob/ramdisk"
+  # The shim hands the kernel this DTB, so its /chosen/bootargs is the
+  # command line (a boot image's --cmdline is not used)
+  local extra=${R0S_CMDLINE_EXTRA:-}
+  ((rescue)) && extra+=" omamobile.initramfs"
+  if [[ -n ${extra// /} ]]; then
+    fdtput -t s "$tmp/uniLoader/blob/dtb" /chosen bootargs "$(fdtget "$tmp/uniLoader/blob/dtb" /chosen bootargs) ${extra# }"
+  fi
+  say "bootargs: $(fdtget "$tmp/uniLoader/blob/dtb" /chosen bootargs)"
+  make -C "$tmp/uniLoader" ARCH=aarch64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" >/dev/null 2>&1 ||
+    die "the uniLoader build failed (make -C a copy of $UNILOADER)"
+  mkdir -p "$out"
+  # recovery: header v2 laid out as stock's, with stock's DTB and recovery
+  # DTBO, our initramfs, and an AVB hash footer with the AVB test key (the
+  # unlocked bootloader refuses recovery without a footer: "SVB Fail")
+  python3 "$TOOLCHAIN/mkbootimg/mkbootimg.py" --header_version 2 --kernel "$tmp/uniLoader/uniLoader" \
+    --ramdisk "$rd" --dtb "$STOCK/recovery/dtb" --recovery_dtbo "$STOCK/recovery/recovery_dtbo" \
+    --base 0x10000000 --kernel_offset 0x00008000 --ramdisk_offset 0x04000000 \
+    --tags_offset 0x0 --dtb_offset 0x0 --pagesize 4096 \
+    --os_version "$OS_VERSION" --os_patch_level "$OS_PATCH_LEVEL" --board "$BOARD" \
+    --cmdline "$CMDLINE" -o "$out/recovery.img"
+  python3 "$TOOLCHAIN/avb/avbtool.py" add_hash_footer --image "$out/recovery.img" --partition_name recovery \
+    --partition_size 100663296 --key "$TOOLCHAIN/avb/test/data/testkey_rsa4096.pem" \
+    --algorithm SHA256_RSA4096 --rollback_index 0
+  # boot: header v4 as stock's, the shim as its kernel and stock's ramdisk
+  python3 "$TOOLCHAIN/mkbootimg/mkbootimg.py" --header_version 4 --kernel "$tmp/uniLoader/uniLoader" \
+    --ramdisk "$STOCK/boot/ramdisk" --os_version "$OS_VERSION" --os_patch_level "$OS_PATCH_LEVEL" -o "$out/boot.img"
+  (( $(stat -c %s "$out/boot.img") <= 67108864 )) || die "boot.img is over the 64 MiB partition"
+  printf '%s\n' "$(cat "$KERNEL_OUT/include/config/kernel.release") $DTB_NAME${extra:+ +$extra}" > "$out/BUILD"
+  (cd "$out" && sha256sum boot.img recovery.img > SHA256SUMS)
+  ls -l "$out"
+  say "Images in $out$( ((rescue)) && echo ' (rescue: the initramfs stays in its shell)')"
+}
+
+# --- flash ---------------------------------------------------------------------------
+cmd_flash() {
+  kernel_vars
+  local out=$KERNEL_OUT/images/r0s
+  [[ -f $out/boot.img && -f $out/recovery.img ]] || die "no images in $out (tools/r0s-install images)"
+  (cd "$out" && sha256sum -c --quiet SHA256SUMS) || die "the images changed since they were packed"
+  need "$SAMLOADER" || die "no samloader"
+  lsusb | grep -q "$DOWNLOAD_USB" || die "no phone in Download mode on USB (tools/r0s-install download-mode, or the buttons: INSTALL.md)"
+  confirm "Write $(cat "$out/BUILD") to the phone's boot and recovery partitions."
+  say "samloader: RECOVERY and BOOT (no progress is printed; about a minute)"
+  "$SAMLOADER" flash -p RECOVERY "$out/recovery.img" -p BOOT "$out/boot.img"
+  say "Written. The phone restarts; wait for the USB network (172.16.42.1)."
+}
+
+cmd_download_mode() {
+  if [[ ${1:-} == --force ]]; then
+    # A driver stuck in its probe can hang a normal restart: write the
+    # reboot-mode register (PMU 0x1586080c = 0x12345671, Download) and restart
+    # with sysrq after syncing. Only when a normal request did not work.
+    confirm "Force the phone into Download mode (sync, then a restart without a clean shutdown)."
+    "$PHONE_SSH" 'sync; python3 -c "
+import mmap,os,struct
+fd=os.open(\"/dev/mem\",os.O_RDWR|os.O_SYNC); m=mmap.mmap(fd,4096,mmap.MAP_SHARED,mmap.PROT_READ|mmap.PROT_WRITE,offset=0x15860000)
+struct.pack_into(\"<I\",m,0x80c,0x12345671)"; sync; echo 1 > /proc/sys/kernel/sysrq; echo s > /proc/sysrq-trigger; sleep 1; echo u > /proc/sysrq-trigger; sleep 2; sync; (sleep 1; echo b > /proc/sysrq-trigger) >/dev/null 2>&1 & exit 0'
+  else
+    "$PHONE_SSH" 'systemctl is-active -q r0s-modem 2>/dev/null && systemctl stop r0s-modem; sync; (sleep 1; reboot-to download) >/dev/null 2>&1 & exit 0'
+  fi
+  for _ in $(seq 1 40); do lsusb | grep -q "$DOWNLOAD_USB" && { say "Download mode"; return 0; }; sleep 2; done
+  die "the phone did not reach Download mode: use the buttons (INSTALL.md)"
+}
+
+# --- root image ----------------------------------------------------------------------
+cmd_root_image() {
+  local src=${1:?usage: r0s-install root-image omamobile-rootfs-r0s-*.img.zst}
+  [[ -f $src ]] || die "no file $src"
+  work_dir
+  local copy=$WORK/root.img conf=$WORK/firstboot.conf keys=$WORK/authorized_keys
+  local username password again hash credential hostname timezone key
+  while true; do
+    read -rp "User name: " username
+    [[ $username =~ ^[a-z_][a-z0-9_-]{0,31}$ && ! $username =~ ^(root|alarm|omamobile|omarchy|sddm|builder|admin)$ ]] && break
+    echo "  lower-case letters, digits, - and _, not a system name" >&2
+  done
+  while true; do
+    read -rsp "Password or PIN (unlocks the phone, and for sudo): " password; echo
+    read -rsp "Again: " again; echo
+    [[ -n $password && $password == "$again" ]] && break
+    echo "  empty, or they don't match" >&2
+  done
+  credential=password; [[ $password =~ ^[0-9]+$ ]] && credential=pin
+  hash=$(printf '%s\n' "$password" | openssl passwd -6 -stdin); unset password again
+  [[ $hash == '$6$'* ]] || die "openssl passwd -6 failed"
+  read -rp "Host name [$username-s22]: " hostname; hostname=${hostname:-$username-s22}
+  [[ $hostname =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || die "not a host name"
+  read -rp "Time zone [$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)]: " timezone
+  timezone=${timezone:-$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)}
+  [[ -f /usr/share/zoneinfo/$timezone ]] || die "not a time zone: $timezone"
+  read -rp "SSH public key for root and $username [$HOME/.ssh/id_ed25519.pub]: " key
+  key=${key:-$HOME/.ssh/id_ed25519.pub}; key=${key/#\~/$HOME}
+  [[ -f $key && $(head -1 "$key") =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com)\  ]] ||
+    die "$key is not an OpenSSH public key"
+  ( umask 077
+    { echo "# Written by r0s-install; omamobile-firstboot reads and deletes it."
+      echo "USERNAME=$username"; echo "PASSWORD_HASH=$hash"; echo "HOSTNAME=$hostname"
+      echo "TIMEZONE=$timezone"; echo "SSH_KEY=$(head -1 "$key")"; echo "CREDENTIAL=$credential"; } > "$conf"
+    head -1 "$key" > "$keys" )
+  say "A copy of the root image with these answers: $copy"
+  zstd -q -d --sparse -f "$src" -o "$copy"
+  [[ $(dumpe2fs -h "$copy" 2>/dev/null | sed -n 's/^Filesystem volume name: *//p') == omamobile-root ]] ||
+    die "$src is not an Omamobile root image (label omamobile-root)"
+  # debugfs's mkdir on a directory that exists still allocates an inode and
+  # leaves it unconnected: make only the missing ones (as tools/install-phone)
+  local mkdirs="" d
+  for d in /etc/omamobile /root/.ssh; do
+    debugfs -R "stat $d" "$copy" 2>/dev/null | grep -q '^Inode:' || mkdirs+="mkdir $d"$'\n'
+  done
+  debugfs -w -f - "$copy" >/dev/null 2>&1 <<EOF || true
+${mkdirs}rm /etc/omamobile/firstboot.conf
+write "$conf" /etc/omamobile/firstboot.conf
+sif /etc/omamobile/firstboot.conf mode 0100600
+sif /etc/omamobile/firstboot.conf uid 0
+sif /etc/omamobile/firstboot.conf gid 0
+sif /root/.ssh mode 040700
+sif /root/.ssh uid 0
+sif /root/.ssh gid 0
+rm /root/.ssh/authorized_keys
+write "$keys" /root/.ssh/authorized_keys
+sif /root/.ssh/authorized_keys mode 0100600
+sif /root/.ssh/authorized_keys uid 0
+sif /root/.ssh/authorized_keys gid 0
+EOF
+  cmp -s <(debugfs -R "cat /etc/omamobile/firstboot.conf" "$copy" 2>/dev/null) "$conf" || { rm -f "$conf" "$keys"; die "writing firstboot.conf into the copy failed"; }
+  rm -f "$conf" "$keys"
+  e2fsck -fn "$copy" >/dev/null 2>&1 || die "the copy doesn't check clean after the writes"
+  say "Ready: $copy (it holds your password hash: delete it after the install)"
+}
+
+# --- write-root ------------------------------------------------------------------------
+cmd_write_root() {
+  local img=${1:-$WORK/root.img} bs=4194304 ch=64 state total next dev
+  [[ -f $img ]] || die "no root image $img (tools/r0s-install root-image)"
+  state=$img.written
+  total=$(( ($(stat -c %s "$img") + bs - 1) / bs ))
+  "$PHONE_SSH" 'head -1 /etc/os-release | grep -q Alpine' || die "the phone is not in the rescue initramfs (pack with images --rescue)"
+  dev=$("$PHONE_SSH" 'for s in /sys/block/sda/sda*; do grep -qx PARTNAME=userdata $s/uevent && echo /dev/${s##*/}; done')
+  [[ $dev =~ ^/dev/sda[0-9]+$ ]] || die "no userdata partition found on the phone"
+  next=1; [[ -s $state ]] && next=$(cat "$state")
+  [[ $next == done ]] && { say "already written"; return 0; }
+  ((next > 1)) || confirm "Erase the phone's userdata ($dev: Android's data, all of it) and write $img to it."
+  if ((next == 1)); then
+    "$PHONE_SSH" "dd if=/dev/zero of=$dev bs=$bs count=1 conv=fsync 2>/dev/null"
+  fi
+  # 256 MiB chunks, each fsynced, resumable; the first 4 MiB (the superblock)
+  # last, so an interrupted copy never looks like a root file system
+  while ((next < total)); do
+    local n=$ch; ((next + n > total)) && n=$((total - next))
+    dd if="$img" bs=$bs skip="$next" count="$n" status=none |
+      "$PHONE_SSH" "dd of=$dev bs=$bs seek=$next conv=fsync 2>/dev/null" || die "chunk at $next failed: run write-root again to resume"
+    next=$((next + n)); echo "$next" > "$state"
+    printf '\r  %d of %d MiB' $((next * 4)) $((total * 4))
+  done
+  echo
+  dd if="$img" bs=$bs count=1 status=none | "$PHONE_SSH" "dd of=$dev bs=$bs seek=0 conv=fsync 2>/dev/null" || die "the first block failed"
+  echo done > "$state"
+  say "Root written to $dev. Now: tools/r0s-install images (without --rescue), then flash."
+}
+
+# --- modules -------------------------------------------------------------------------------
+cmd_modules() {
+  kernel_vars
+  local rel tarball
+  rel=$(cat "$KERNEL_OUT/include/config/kernel.release")
+  tarball=$KERNEL_OUT/modules-$rel.tar.zst
+  [[ -f $tarball ]] || die "no $tarball (bin/omamobile modules)"
+  say "Installing the modules of $rel on the phone (the whole set, never single files)"
+  "$PHONE_SSH" "cat > /var/tmp/mods.tar.zst && rm -rf /var/tmp/mx && mkdir -p /var/tmp/mx && tar -xf /var/tmp/mods.tar.zst --zstd -C /var/tmp/mx && rm -rf /usr/lib/modules/$rel && mv /var/tmp/mx/$rel /usr/lib/modules/ && depmod $rel && rm -rf /var/tmp/mx /var/tmp/mods.tar.zst && sync && echo installed" < "$tarball"
+}
+
+# --- firmware ---------------------------------------------------------------------------
+# Mount the stock vendor (f2fs, read-only, sudo) and system images for the
+# steps that read them; unmounted again on exit
+mount_stock() {
+  local p
+  MNT=$(mktemp -d)
+  trap 'for p in vendor system; do mountpoint -q "$MNT/$p" && sudo umount "$MNT/$p"; done; rm -rf "$MNT"' EXIT
+  for p in "$@"; do
+    [[ -f $STOCK/super/$p.img ]] || die "no $STOCK/super/$p.img (tools/r0s-install stock AP_FILE)"
+    mkdir -p "$MNT/$p"
+    sudo mount -o ro,loop,nodev,nosuid,noexec "$STOCK/super/$p.img" "$MNT/$p" || die "cannot mount $p.img read-only"
+  done
+}
+
+cmd_firmware() {
+  work_dir
+  local fw=$WORK/firmware/usr/lib/firmware v f hw
+  rm -rf "$WORK/firmware"; mkdir -p "$fw"
+  mount_stock vendor
+  v=$MNT/vendor/firmware
+  cp_fw() { sudo cat "$v/$1" > "$fw/$2" && [[ -s $fw/$2 ]] || die "no $1 in the stock vendor"; }
+  # Wi-Fi (ath11k, WCN6855 = QCA6490): Samsung's own firmware set. The
+  # board data is stock's bdwlan.elf; board-2.bin is an empty container so
+  # linux-firmware's generic entries never win (device/r0s/WIFI.md)
+  for hw in hw2.0 hw2.1; do
+    mkdir -p "$fw/ath11k/WCN6855/$hw"
+    cp_fw qca6490/amss20.bin "ath11k/WCN6855/$hw/amss.bin"
+    cp_fw qca6490/m3.bin "ath11k/WCN6855/$hw/m3.bin"
+    cp_fw qca6490/bdwlan.elf "ath11k/WCN6855/$hw/board.bin"
+    cp_fw qca6490/regdb.bin "ath11k/WCN6855/$hw/regdb.bin"
+    printf 'QCA-ATH11K-BOARD\0\0\0\0' > "$fw/ath11k/WCN6855/$hw/board-2.bin"
+  done
+  # Audio DSP (ABOX): the signed SRAM image the hypervisor verifies, and its
+  # DRAM part (device/r0s/audio/HW.md)
+  cp_fw calliope_sram.bin calliope_sram.bin
+  cp_fw calliope_dram.bin calliope_dram.bin
+  # Haptics (CS40L26): its firmware and wave tables
+  for f in $(sudo ls "$v" | grep -E '^cs40l26.*\.(bin|wmfw)$'); do cp_fw "$f" "$f"; done
+  # Bluetooth is parked (the chip stays in its ROM), but its patch and NVM
+  # are staged under the names hci_qca asks for, for later work
+  mkdir -p "$fw/qca"
+  for f in hpbtfw21.tlv hpnv21.bab; do cp_fw "$f" "qca/$f"; done
+  # GPU (Xclipse 920): the signed unified firmware from vendor_boot's ramdisk
+  # (the GPL source's 2.15.1 copy is refused by the hypervisor's check)
+  mkdir -p "$fw/amdgpu"
+  lz4 -d -c "$STOCK/vendor_boot/vendor_ramdisk" | (cd "$WORK" && cpio -i --quiet --to-stdout lib/firmware/sgpu/vangogh_lite_unified.bin) \
+    > "$fw/amdgpu/xclipse920_unified.bin"
+  [[ -s $fw/amdgpu/xclipse920_unified.bin ]] || die "no sgpu firmware in the stock vendor_boot"
+  chmod -R u=rwX,go=rX "$WORK/firmware"
+  (cd "$WORK/firmware" && find usr -type f -print0 | sort -z | xargs -0 sha256sum) > "$WORK/firmware.SHA256SUMS"
+  say "$(wc -l < "$WORK/firmware.SHA256SUMS") files in $WORK/firmware. Samsung's: never share them."
+}
+
+cmd_firmware_push() {
+  [[ -d $WORK/firmware/usr ]] || die "no extracted firmware (tools/r0s-install firmware)"
+  tar -C "$WORK/firmware" --owner=0 --group=0 -cf - usr | "$PHONE_SSH" 'tar -xf - -C / --no-same-owner && sync && echo firmware installed'
+  say "Firmware on the phone; restart it so Wi-Fi, haptics and the GPU find theirs."
+}
+
+# --- gnss ------------------------------------------------------------------------------
+cmd_gnss() {
+  work_dir
+  local g=$ROOT/device/r0s/gnss b=$WORK/gnss/r0s-gnss ndk cc
+  ndk=${NDK:-$("$ROOT/tools/fetch-ndk" --print 2>/dev/null || true)}
+  [[ -n $ndk && -d $ndk ]] || die "no Android NDK: tools/fetch-ndk --accept-google-terms (or NDK=)"
+  cc=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang
+  [[ -x $cc ]] || die "no aarch64 clang in $ndk"
+  rm -rf "$WORK/gnss"; mkdir -p "$b/prebuilt" "$b/profiles"
+  mount_stock system vendor
+  # The stock image (gpsd, the HAL and what they link) from the owner's own
+  # system and vendor partitions
+  sudo "$g/extract-r0s-gnss-image" -s "$MNT/system" -v "$MNT/vendor" "$WORK/gnss/image"
+  sudo chown -R "$(id -u):$(id -g)" "$WORK/gnss/image"
+  tar -C "$WORK/gnss/image" -czf "$b/gnss-r0s-image.tar.gz" root
+  "$cc" -O2 -Wall -Wextra -o "$b/prebuilt/r0s-gnss-hidl-client" "$g/r0s-gnss-hidl-client.c"
+  cp "$g/install-r0s-gnss" "$g/props.conf" "$g/r0s-gnss.service" "$g/r0s-gnss-force.service" \
+    "$g/r0s-gnss-nmea.service" "$g/r0s-gnss-nmea.socket" "$g/r0s-gnss-wait-fix" "$b/"
+  cp "$g/profiles/gnss-r0s.conf" "$b/profiles/"
+  tar -C "$WORK/gnss" -czf "$WORK/gnss/r0s-gnss-bundle.tar.gz" r0s-gnss
+  say "GNSS bundle: $WORK/gnss/r0s-gnss-bundle.tar.gz (Samsung's binaries: never share it)"
+}
+
+cmd_gnss_push() {
+  local t=$WORK/gnss/r0s-gnss-bundle.tar.gz
+  [[ -f $t ]] || die "no bundle (tools/r0s-install gnss)"
+  "$PHONE_SSH" 'pacman -Q omamobile-gnss >/dev/null' || die "install omamobile-gnss on the phone first"
+  "$PHONE_SSH" 'rm -rf /var/tmp/r0s-gnss && mkdir -p /var/tmp/r0s-gnss && tar -xzf - -C /var/tmp/r0s-gnss && /var/tmp/r0s-gnss/r0s-gnss/install-r0s-gnss && rm -rf /var/tmp/r0s-gnss' < "$t"
+}
+
+# --- packages ------------------------------------------------------------------------------
+cmd_packages() {
+  [[ -f $ROOT/keys/r0s/fingerprint ]] || die "no local key: tools/local-key-init r0s"
+  "$ROOT/tools/build-packages" --local r0s packages/omamobile-r0s-aquamarine packages/omamobile-device-r0s \
+    packages/omamobile-r0s-modem packages/omamobile-r0s-camera packages/omamobile-shell packages/tuxosk "$@"
+  say "Packages in out/r0s/repo/aarch64; libcamera (slow, about an hour): tools/build-packages --local r0s packages/libcamera"
+}
+
+cmd_repo_push() {
+  local repo=$ROOT/out/r0s/repo fpr
+  [[ -f $repo/aarch64/omamobile.db ]] || die "no out/r0s/repo (tools/r0s-install packages)"
+  if [[ ${1:-} == --trust ]]; then
+    fpr=$(cat "$ROOT/keys/r0s/fingerprint")
+    confirm "Make the phone's pacman trust your local key $fpr (keys/r0s), which signs out/r0s/repo."
+    "$PHONE_SSH" "cat > /var/tmp/r0s-local.asc && pacman-key --add /var/tmp/r0s-local.asc && pacman-key --lsign-key $fpr && rm -f /var/tmp/r0s-local.asc" < "$ROOT/keys/r0s/public.asc"
+  fi
+  tar -C "$repo" -cf - aarch64 | "$PHONE_SSH" '
+    set -e
+    rm -rf /var/lib/omamobile/repo.new && mkdir -p /var/lib/omamobile/repo.new
+    tar xf - -C /var/lib/omamobile/repo.new --no-same-owner
+    rm -rf /var/lib/omamobile/repo.old
+    [ -d /var/lib/omamobile/repo ] && mv /var/lib/omamobile/repo /var/lib/omamobile/repo.old
+    mv /var/lib/omamobile/repo.new /var/lib/omamobile/repo && rm -rf /var/lib/omamobile/repo.old
+    grep -qx "Server = file:///var/lib/omamobile/repo/\$arch" /etc/pacman.d/omamobile-mirrorlist ||
+      echo "note: the phone does not follow the local channel: sudo omamobile-update channel local"'
+  say "Pushed. On the phone: omamobile-update check, then sudo pacman -S the packages you want."
+}
+
+case ${1:-} in
+  repo-push) shift; cmd_repo_push "$@" ;;
+  check) shift; cmd_check "$@" ;;
+  stock) shift; cmd_stock "$@" ;;
+  kernel) shift; cmd_kernel "$@" ;;
+  images) shift; cmd_images "$@" ;;
+  flash) shift; cmd_flash "$@" ;;
+  download-mode) shift; cmd_download_mode "$@" ;;
+  root-image) shift; cmd_root_image "$@" ;;
+  write-root) shift; cmd_write_root "$@" ;;
+  modules) shift; cmd_modules "$@" ;;
+  firmware) shift; cmd_firmware "$@" ;;
+  firmware-push) shift; cmd_firmware_push "$@" ;;
+  gnss) shift; cmd_gnss "$@" ;;
+  gnss-push) shift; cmd_gnss_push "$@" ;;
+  packages) shift; cmd_packages "$@" ;;
+  -h | --help | help) sed -n '3,54p' "$self" | sed 's/^# \{0,1\}//' ;;
+  *) sed -n '3,54p' "$self" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

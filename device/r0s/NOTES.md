@@ -8,6 +8,22 @@ whether it was checked on the phone ([V]) or inferred ([I]). Newest first.
 Status: a local, unreviewed port. Nothing here has an entry in CONTRIBUTING.md
 section 3.1, and the phone has no A/B slots.
 
+Install guide: [INSTALL.md](INSTALL.md). The bring-up's local helpers that
+older entries and runbooks in this folder name are now in the repository:
+
+| Bring-up helper | Now |
+| --- | --- |
+| `r0s-pack.sh`, `r0s-pack-boot.sh` (`R0S_DTB`, `R0S_CMDLINE_EXTRA`) | `tools/r0s-install images [--rescue]` (same variables) |
+| `r0s-cycle.sh`, `r0s-force-download.sh` | `tools/r0s-install download-mode [--force]`, then `flash` |
+| `r0s-gpu-pass2.sh` | the second pass of `tools/r0s-install kernel` |
+| `r0s-write-root.sh` | `tools/r0s-install write-root` |
+| `r0s-return.sh` (modules, firmware) | `tools/r0s-install modules`, `firmware`, `firmware-push` |
+| `r0s-firmware-wifi-bt.sh`, `r0s-audio-fw-extract.sh`, `r0s-gpu-fw-extract.sh` | `tools/r0s-install firmware` (the GPU image now from `vendor_boot`) |
+| `modem-pkg/`, `camera-pkg/r0s-camera-config/` | `packages/omamobile-r0s-modem`, `packages/omamobile-r0s-camera` |
+| `camera-pkg/libcamera-pkg/` 0058 | `packages/libcamera` 0.7.2-4.24 |
+| `swipe/tuxosk-pkg/`, `tuxosk-osk` and its hand edits | `packages/tuxosk`, `omamobile-shell` 0.2.168 (`omamobile-osk use tuxosk`) |
+| `/usr/local/lib/r0s` Aquamarine, `/usr/local/bin/r0s-*`, `/etc` drop-ins | `packages/omamobile-r0s-aquamarine`, `packages/omamobile-device-r0s` 0.2.0 |
+
 ## 2026-12-04 — the desktop renders and takes touch
 
 - **The session showed one frame and then nothing new.** [V] Hyprland's log

@@ -1,0 +1,70 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# tools/r0s-install without a phone or Samsung's files: it parses, prints its
+# usage, unpacks synthetic header-v2 (recovery), v4 (boot) and vendor_boot v4
+# images into the sections and header values the packing step reuses, refuses
+# a work folder inside a git work tree, and never names a block device to
+# write outside write-root.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+fail() { echo "not ok - $*"; exit 1; }
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+bash -n tools/r0s-install || fail "r0s-install parses"
+tools/r0s-install help | grep -q 'tools/r0s-install images \[--rescue\]' || fail "help lists the steps"
+rc=0; tools/r0s-install frobnicate >/dev/null 2>&1 || rc=$?; [[ $rc == 2 ]] || fail "an unknown step is refused"
+echo "ok - r0s-install parses and prints its usage"
+
+python3 -I - "$t" <<'PY'
+import struct, sys
+t = sys.argv[1]
+def pad(b, page): return b + b"\0" * (-len(b) % page)
+page = 4096
+# header v2 (recovery): kernel, ramdisk, second, recovery_dtbo, dtb
+k, r, dtbo, dtb = b"K" * 5000, b"R" * 3000, b"O" * 100, b"D" * 200
+ver = (12 << 14) << 11 | ((25 << 4) | 9)          # 12.0.0, 2025-09
+h = bytearray(1660)
+h[0:8] = b"ANDROID!"
+struct.pack_into("<10I", h, 8, len(k), 0x10008000, len(r), 0x14000000, 0, 0x10f00000, 0x10000000, page, 2, ver)
+h[48:59] = b"SRPUH13A018"
+h[64:64 + 20] = b"androidboot.test=1 x"
+off_dtbo = page + len(pad(k, page)) + len(pad(r, page))
+struct.pack_into("<IQIIQ", h, 1632, len(dtbo), off_dtbo, 1660, len(dtb), 0x10000000)
+open(t + "/recovery.img", "wb").write(pad(bytes(h), page) + pad(k, page) + pad(r, page) + pad(dtbo, page) + pad(dtb, page))
+# header v4 (boot): kernel, ramdisk
+h = bytearray(1584)
+h[0:8] = b"ANDROID!"
+struct.pack_into("<4I", h, 8, len(k), len(r), ver, 1584)
+struct.pack_into("<I", h, 40, 4)
+open(t + "/boot.img", "wb").write(pad(bytes(h), page) + pad(k, page) + pad(r, page))
+# vendor_boot v4: the vendor ramdisk follows the page-aligned header
+h = bytearray(2128)
+h[0:8] = b"VNDRBOOT"
+struct.pack_into("<5I", h, 8, 4, page, 0x10008000, 0x14000000, len(r))
+struct.pack_into("<I", h, 2112, 2128)
+open(t + "/vendor_boot.img", "wb").write(pad(bytes(h), page) + pad(r, page))
+PY
+source <(sed -n '/^bootimg_unpack() {/,/^}/p' tools/r0s-install)
+bootimg_unpack "$t/recovery.img" "$t/rec" > "$t/rec.h"
+grep -qx 'BOARD=SRPUH13A018' "$t/rec.h" && grep -qx 'OS_VERSION=12.0.0' "$t/rec.h" && grep -qx 'OS_PATCH_LEVEL=2025-09' "$t/rec.h" &&
+  grep -qx 'CMDLINE=androidboot.test=1 x' "$t/rec.h" && grep -qx 'HEADER_VERSION=2' "$t/rec.h" || fail "recovery header: $(cat "$t/rec.h")"
+[[ $(head -c 5000 "$t/rec/kernel" | tr -d K | wc -c) == 0 && $(stat -c %s "$t/rec/kernel") == 5000 ]] || fail "recovery kernel section"
+[[ $(stat -c %s "$t/rec/ramdisk") == 3000 && $(stat -c %s "$t/rec/recovery_dtbo") == 100 && $(stat -c %s "$t/rec/dtb") == 200 ]] ||
+  fail "recovery sections"
+[[ $(tr -d D < "$t/rec/dtb" | wc -c) == 0 && $(tr -d O < "$t/rec/recovery_dtbo" | wc -c) == 0 ]] || fail "recovery DTB and DTBO bytes"
+echo "ok - a header-v2 recovery image unpacks into its sections and stock's header values"
+bootimg_unpack "$t/boot.img" "$t/boot" > "$t/boot.h"
+grep -qx 'HEADER_VERSION=4' "$t/boot.h" && [[ $(stat -c %s "$t/boot/ramdisk") == 3000 && $(tr -d R < "$t/boot/ramdisk" | wc -c) == 0 ]] ||
+  fail "boot v4: $(cat "$t/boot.h")"
+bootimg_unpack "$t/vendor_boot.img" "$t/vb" > "$t/vb.h"
+[[ $(stat -c %s "$t/vb/vendor_ramdisk") == 3000 ]] || fail "vendor_boot ramdisk"
+echo "ok - boot v4 and vendor_boot v4 unpack"
+rc=0; bootimg_unpack /etc/hostname "$t/x" >/dev/null 2>&1 || rc=$?; ((rc != 0)) || fail "a file that isn't a boot image is refused"
+echo "ok - a file that isn't a boot image is refused"
+
+rc=0; R0S_WORK=$PWD/out/.r0s-install-test tools/r0s-install stock /etc/hostname >/dev/null 2>&1 || rc=$?
+rmdir out/.r0s-install-test 2>/dev/null || true
+((rc != 0)) || fail "a work folder inside the repository is refused"
+echo "ok - Samsung's files never go into a git work tree"
+if grep -nE 'of=/dev/' tools/r0s-install | grep -v 'of=\$dev'; then fail "only write-root writes a block device"; fi
+grep -q 'confirm "Erase the phone' tools/r0s-install && grep -q 'confirm "Write' tools/r0s-install || fail "flash and write-root ask first"
+echo "ok - only flash and write-root write to the phone's storage, and both ask"
