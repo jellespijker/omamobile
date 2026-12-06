@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+# Galaxy S22 modem processor (CP, Shannon 5133AP) booted to ONLINE with its
+# radio off, so the GNSS core can use the RF chip the CP owns
+# (device/r0s/MODEM.md). One attempt per boot: a failure leaves the CP off
+# until the next reboot. The kernel resets the CP at shutdown.
+[Unit]
+Description=Galaxy S22 modem processor for GNSS (CP boot, radio off)
+After=local-fs.target systemd-modules-load.service
+Before=omamobile-gnss.service r0s-gnss.service
+ConditionPathExists=/proc/device-tree/soc@0/modem@15940000/compatible
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/omamobile-r0s-modem/r0s-modem-start
+TimeoutStartSec=240
+
+[Install]
+WantedBy=multi-user.target

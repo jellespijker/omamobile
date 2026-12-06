@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# r0s-modem-online: exit 0 if the Galaxy S22's modem processor (CP) is
+# ONLINE, else 1 with a reason. The GNSS units run it before they start: the
+# GNSS core needs the CP for its RF chip, and without it the core only
+# fault-loops ("rfic request fail"), so the stack refuses to start instead.
+# Online also means the CP confirmed its radio is off (LPM).
+for d in /sys/bus/platform/devices/*.modem; do
+  [ -e "$d/stage" ] || continue
+  s=$(cat "$d/stage")
+  if [ "$s" = online ]; then
+    grep -q '^radio_state LPM .*confirmed 1' "$d/status" 2>/dev/null && exit 0
+    echo "r0s-modem-online: the CP is online but its radio is not confirmed off: $(grep '^radio_state' "$d/status")" >&2
+    exit 1
+  fi
+  echo "r0s-modem-online: the modem (CP) is '$s', not online: GNSS needs it (journalctl -u r0s-modem)" >&2
+  exit 1
+done
+echo "r0s-modem-online: the modem driver is not loaded: GNSS needs the CP (journalctl -u r0s-modem)" >&2
+exit 1

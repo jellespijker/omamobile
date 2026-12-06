@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+post_install() {
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable r0s-modem.service 2>/dev/null || true
+  # The bundle's socket and the Location switch's socket listen on the same
+  # path; the switch's one (omamobile-gnss-nmea.socket) is the one to use.
+  if systemctl is-enabled -q r0s-gnss-nmea.socket 2>/dev/null; then
+    systemctl disable --now r0s-gnss-nmea.socket 2>/dev/null || true
+    echo "omamobile-r0s-modem: disabled r0s-gnss-nmea.socket (the Location switch uses omamobile-gnss-nmea.socket)"
+  fi
+  echo "omamobile-r0s-modem: r0s-modem.service enabled; the CP boots at the next boot"
+  echo "  (needs a kernel whose exynos2200-cp has lpm_at_online, with the exynos2200-r0s-camera-af or -modem DTB)."
+  echo "  Location: omamobile-gnss on   (or the shell's Location switch)"
+}
+post_upgrade() {
+  systemctl daemon-reload 2>/dev/null || true
+}
+pre_remove() {
+  systemctl disable r0s-modem.service 2>/dev/null || true
+}
+post_remove() {
+  systemctl daemon-reload 2>/dev/null || true
+}

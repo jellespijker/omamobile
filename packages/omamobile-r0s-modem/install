@@ -1,0 +1,14 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Stage omamobile-r0s-modem into DESTDIR. Nothing is enabled here: the
+# package's post_install enables r0s-modem.service (the CP boots only after
+# the owner installed this package on purpose).
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+destination=${1:?Usage: ./install DESTDIR}
+[[ $destination == /* && $destination != "/" ]] || { echo "Use an absolute staging directory" >&2; exit 1; }
+for file in bin/*; do install -Dm755 "$file" "$destination/usr/lib/omamobile-r0s-modem/${file##*/}"; done
+while IFS= read -r -d '' file; do
+  install -Dm644 "$file" "$destination/usr/lib/${file#vendor/}"
+done < <(find vendor -type f -print0)
+install -Dm644 LICENSE "$destination/usr/share/licenses/omamobile-r0s-modem/LICENSE"

@@ -1,0 +1,115 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# r0s-modem-start: boot the Galaxy S22's modem processor (CP) to ONLINE at
+# boot, for GNSS (device/r0s/MODEM.md). Run by r0s-modem.service, once.
+#
+#  1. Refuse unless efs, sec_efs, cpefs and radio are read-only and
+#     unmounted, the module is not loaded yet, and no attempt was made in
+#     this boot (a failed CP is never retried before a reboot).
+#  2. Copy the radio image (dd, O_DIRECT) and efs/nv_data.bin (debugfs -c,
+#     read-only) into /run/r0s-modem (tmpfs, 0700).
+#  3. modprobe exynos2200-cp (options in /usr/lib/modprobe.d/
+#     omamobile-r0s-modem.conf: init_end=1 radio_guard=1 lpm_at_online=1)
+#     and write "online" to its stage file, which runs power, load, auth,
+#     release, online, and puts the CP's radio in LPM. Refuse a kernel whose
+#     module can't do that, and require "radio_state LPM" confirmed after.
+#  4. Delete both copies whatever happened (the NV is in CP memory now).
+#     On failure write "off" (the CP is reset and stays off) and exit 1.
+#
+# It writes no block device. The NV copy is never printed or kept.
+set -uo pipefail
+
+R=/run/r0s-modem
+MARK=/run/r0s-modem.attempted
+FWP=/sys/module/firmware_class/parameters/path
+TIMEOUT=${R0S_MODEM_TIMEOUT:-150}
+
+say() { echo "r0s-modem: $*"; }
+
+devdir() {
+  local d
+  for d in /sys/bus/platform/devices/*.modem; do
+    [[ -e $d/stage ]] && { echo "$d"; return 0; }
+  done
+  return 1
+}
+
+part() {	# kernel name of the partition labelled $1
+  local f
+  f=$(grep -lx "PARTNAME=$1" /sys/class/block/*/uevent 2>/dev/null | head -1)
+  [[ -n $f ]] && basename "$(dirname "$f")"
+}
+
+wipe() {
+  rm -f "$R/nv_data.bin" "$R/modem.bin"
+  rmdir "$R" 2>/dev/null
+  [[ -n ${OLD_FWP+x} ]] && printf '%s' "$OLD_FWP" > "$FWP" 2>/dev/null
+  true
+}
+
+fail() {
+  local d
+  say "FAILED: $*"
+  wipe
+  if d=$(devdir) && [[ $(cat "$d/stage") != off ]]; then
+    echo off > "$d/stage" 2>/dev/null && say "CP reset; it stays off until a reboot"
+    grep -E '^(stage|PMU|smc|ipc|udl|radio_state)' "$d/status" 2>/dev/null | sed 's/^/r0s-modem: /'
+  fi
+  exit 1
+}
+
+# Once per boot. A second start (systemctl start, or a GNSS unit's
+# Requires=) only reports the state.
+if [[ -e $MARK ]]; then
+  if d=$(devdir) && [[ $(cat "$d/stage") == online ]]; then
+    say "CP already online"; exit 0
+  fi
+  say "the CP was already tried this boot and is not online: reboot to try again"
+  exit 1
+fi
+: > "$MARK"
+
+# 1. Preconditions: partitions read-only (the initramfs storage guard sets
+# them so) and unmounted.
+for p in efs sec_efs cpefs radio; do
+  d=$(part "$p") || true
+  [[ -n $d ]] || fail "no partition $p"
+  [[ $(cat "/sys/class/block/$d/ro") == 1 ]] || fail "$p (/dev/$d) is writable: the storage guard did not run"
+  grep -q "^/dev/$d " /proc/mounts && fail "$p (/dev/$d) is mounted"
+done
+grep -q '^exynos2200_cp ' /proc/modules && fail "exynos2200-cp is already loaded (by hand?)"
+# The CP turns its radio on by itself: never boot it with a module that
+# can't put it back in LPM.
+modinfo -p exynos2200-cp 2>/dev/null | grep -c '^lpm_at_online:' >/dev/null \
+  || fail "this kernel's exynos2200-cp has no lpm_at_online: not booting the CP (its radio would come up on)"
+
+# 2. Copies in RAM.
+umask 077
+{ mkdir -p "$R" && chmod 700 "$R"; } || fail "cannot make $R"
+dd if="/dev/$(part radio)" of="$R/modem.bin" bs=1M iflag=direct status=none \
+  || fail "radio read"
+head -c 3 "$R/modem.bin" | grep -q TOC || fail "radio image has no TOC"
+debugfs -c -R "dump /nv_data.bin $R/nv_data.bin" "/dev/$(part efs)" >/dev/null 2>&1 \
+  || fail "efs read"
+[[ $(stat -c %s "$R/nv_data.bin" 2>/dev/null) == 1048576 ]] || fail "nv_data.bin is not 1 MiB"
+OLD_FWP=$(cat "$FWP" 2>/dev/null)
+printf '%s' /run > "$FWP" || fail "cannot set the firmware path"
+
+# 3. Boot.
+modprobe exynos2200-cp || fail "modprobe exynos2200-cp"
+d=$(devdir) || fail "no exynos2200-cp device (wrong DTB?)"
+say "booting the CP (timeout ${TIMEOUT} s)"
+if ! timeout "$TIMEOUT" sh -c "echo online > '$d/stage'"; then
+  fail "stage online: $(cat "$d/stage")"
+fi
+[[ $(cat "$d/stage") == online ]] || fail "stage is $(cat "$d/stage")"
+[[ $(cat /sys/module/exynos2200_cp/parameters/lpm_at_online) == Y ]] \
+  || fail "lpm_at_online is off (a modprobe.d override?)"
+grep -q '^radio_state LPM .*confirmed 1' "$d/status" \
+  || fail "the CP did not confirm radio off: $(grep '^radio_state' "$d/status")"
+
+# 4. Done: the images are in CP memory.
+wipe
+st=$(grep -o 'rat_mode [0-9]*' "$d/status")
+say "CP ONLINE ($st, $(grep -o '^radio_state [A-Za-z]*' "$d/status")); NV copy removed from /run"
+exit 0

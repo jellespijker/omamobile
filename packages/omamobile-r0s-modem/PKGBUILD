@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+# Galaxy S22 (r0s): the modem processor (CP) booted at start with its radio
+# off (airplane mode), for GNSS, whose RF chip the CP owns
+# (device/r0s/MODEM.md, device/r0s/CELLULAR.md section 10). r0s-modem.service
+# boots the CP through the kernel's exynos2200-cp module, from the phone's
+# own radio partition and NV, and requires the CP to confirm LPM; drop-ins put
+# the Location switch's GNSS units (omamobile-gnss) on the gnss-r0s stack
+# behind it. No mobile data, SMS or calls: the CP never leaves LPM.
+pkgname=omamobile-r0s-modem
+pkgver=$(cat "${startdir:-.}/version")
+pkgrel=1
+pkgdesc="Galaxy S22 (r0s): the modem processor in airplane mode at boot, for GNSS; GNSS units wired behind it"
+arch=(any)
+url="https://github.com/derekross/omamobile"
+license=(MIT)
+# A kernel whose exynos2200-cp has lpm_at_online is checked at start
+depends=(bash coreutils e2fsprogs kmod systemd grep omamobile-device-r0s)
+optdepends=('omamobile-gnss: the Location switch, GeoClue source and agent')
+install=omamobile-r0s-modem.install
+
+check() {
+  "$startdir/test/all"
+}
+
+package() {
+  "$startdir/install" "$pkgdir"
+}

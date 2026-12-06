@@ -1,0 +1,35 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Offline checks for omamobile-r0s-modem: what is installed, that the scripts
+# parse, and the safety properties the start script promises (read-only
+# partitions, one attempt per boot, the radio confirmed off, the NV copy
+# removed). The CP boot itself needs the phone.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { echo "not ok - $*" >&2; exit 1; }
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+./install "$tmp/root"
+r=$tmp/root/usr/lib
+for f in omamobile-r0s-modem/r0s-modem-start omamobile-r0s-modem/r0s-modem-online; do [[ -x $r/$f ]] || fail "$f"; done
+for f in systemd/system/r0s-modem.service modprobe.d/omamobile-r0s-modem.conf \
+  systemd/system/omamobile-gnss.service.d/50-r0s.conf systemd/system/omamobile-gnss-nmea.service.d/50-r0s.conf \
+  systemd/system/r0s-gnss.service.d/50-r0s-modem.conf systemd/system/r0s-gnss-nmea.service.d/50-r0s-modem.conf; do
+  [[ -f $r/$f ]] || fail "$f"
+done
+echo "ok - installed"
+bash -n bin/r0s-modem-start && sh -n bin/r0s-modem-online || fail "scripts parse"
+echo "ok - scripts parse"
+s=bin/r0s-modem-start
+grep -q 'for p in efs sec_efs cpefs radio' $s && grep -qF '/ro") == 1' $s || fail "refuses writable NV and radio partitions"
+grep -q 'MARK=/run/r0s-modem.attempted' $s || fail "one attempt per boot"
+grep -q "radio_state LPM .*confirmed 1" $s || fail "requires the CP to confirm its radio is off"
+grep -q 'lpm_at_online' $s || fail "refuses a kernel that can't put the radio in LPM"
+grep -q 'rm -f "$R/nv_data.bin" "$R/modem.bin"' $s || fail "removes the NV and radio copies"
+if grep -nE '\bdd\b.*of=/dev/|debugfs -w|mount .*-o rw' $s; then fail "never writes a block device"; fi
+echo "ok - safety: read-only NV, one attempt, radio off confirmed, copies removed, no block writes"
+grep -q 'options exynos2200-cp .*lpm_at_online=1' vendor/modprobe.d/omamobile-r0s-modem.conf || fail "lpm_at_online on"
+grep -q 'radio_guard=1' vendor/modprobe.d/omamobile-r0s-modem.conf || fail "radio_guard on"
+echo "ok - module options keep the radio off"
+grep -q '^ExecStartPre=/usr/lib/omamobile-r0s-modem/r0s-modem-online' vendor/systemd/system/omamobile-gnss.service.d/50-r0s.conf ||
+  fail "the Location switch refuses to start GNSS without the CP"
+echo "ok - GNSS waits for the CP"
