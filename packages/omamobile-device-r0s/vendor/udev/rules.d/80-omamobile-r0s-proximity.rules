@@ -1,0 +1,4 @@
+# STK33915 proximity (stk3310 driver): measured on r0s, nothing in front of
+# the screen reads a flat ~250, a hand over the earpiece 550-2000.
+# iio-sensor-proxy ignores a proximity sensor without this property.
+SUBSYSTEM=="iio", ATTR{name}=="stk3310", ENV{PROXIMITY_NEAR_LEVEL}="450"
