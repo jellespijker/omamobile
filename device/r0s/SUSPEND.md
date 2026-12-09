@@ -936,3 +936,626 @@ the last change as the culprit.
 - **Install:** the module install line from S1, with
   `O=$HOME/omamobile-kernel/out-s2idle-pcie`. Then pack with
   `R0S_DTB=exynos2200-r0s-camera-af`.
+
+## 11. Second c-platform hang (2026-12-08), with the root port kept in D0
+
+**What happened.** The run was on `camera/50mp-clean` `2e943cfd0d57`
+(contains `610296240`; `root_port_d3=N`), with the `camera-af` DTB, the
+modem off, `ath11k_pci` removed (`modprobe -r`, firmware RDDM again),
+camera/audio/amdgpu loaded and gpu-keep-on. b-devices passed;
+c-platform didn't come back. So root-port D3 was not the only cause.
+**From here on: visibility first, then bisection.**
+
+That kernel already has the soft/hard lockup and hung-task detectors
+(`out-50mp-clean/.config`), so no rebuild is needed:
+
+- **The panics are runtime sysctls, armed only for the test.** `s2idle.sh
+  prep` sets `kernel.softlockup_panic`, `hardlockup_panic`,
+  `hung_task_panic` (timeout 30 s) and `panic_on_oops`; `done` restores
+  them. They are not on the command line, so a slow probe at boot can't
+  panic-loop the phone. `panic=10` is already in the bootargs.
+- **Only ramoops moves,** which is a DTB-only change.
+- **The console log needs `no_console_suspend`.** Without it,
+  `suspend_console()` stops every console, the pstore console included,
+  at "Suspending console(s)", before the late and noirq phases.
+
+### 11.1 ramoops moved (DTB only), branch `pm/s2idle-diag`
+
+`pm/s2idle-diag` (from `camera/50mp-clean` `2e943cfd0`, worktree
+`~/omamobile-kernel/wt/pm-s2idle-diag`) commit `8ec1e482c` adds two
+boards. In both, the old range at 0xfd010000 stays reserved no-map:
+
+| DTB | ramoops | Why |
+|---|---|---|
+| `exynos2200-r0s-camera-af-pstore-hi` | **0x9fde00000**, 2 MiB: the top of DRAM bank 2, outside every stock reservation | first choice: sboot has no reason to touch it |
+| `exynos2200-r0s-camera-af-pstore-s2d` | 0xfd610000, 2 MiB: the start of stock's `log_s2d` (scan-to-DRAM, written only when a scan dump is taken); debug-snapshot split around it | fallback |
+
+- **pmsg is added** (`pmsg-size = 0x10000`), so `/dev/pmsg0` exists.
+- **No kernel rebuild.** I compiled both DTBs with cpp+dtc from the branch.
+  The plain `camera-af` built the same way is identical to the kernel's
+  own DTB, `__symbols__` aside. I copied them into
+  **`~/omamobile-kernel/out-50mp-clean/arch/arm64/boot/dts/exynos/`**,
+  next to the existing DTBs (nothing there was overwritten). So they pack
+  with the kernel and modules already on the phone (`g2e943cfd0d57`).
+
+### 11.2 Run P: pstore probe, no sleep
+
+Two quick boots, with no hang involved.
+
+```sh
+cd ~/omamobile-kernel
+O=out-50mp-clean
+EXTRA="no_console_suspend modprobe.blacklist=ath11k_pci,ath11k"
+R0S_DTB=exynos2200-r0s-camera-af-pstore-hi R0S_CMDLINE_EXTRA="$EXTRA" ./r0s-pack.sh $O
+R0S_DTB=exynos2200-r0s-camera-af-pstore-hi R0S_CMDLINE_EXTRA="$EXTRA" ./r0s-pack-boot.sh $O
+./r0s-cycle.sh $O
+```
+
+**P1: does the region keep data over a clean reboot?**
+
+```sh
+$SSH 'dmesg | grep -iE "ramoops|pstore"; ls /dev/pmsg0 /sys/fs/pstore/; tr " " "\n" < /proc/cmdline | grep -E "panic|console_suspend|blacklist"'
+$SSH 'echo "pmsg-probe-$(date +%s)" > /dev/pmsg0; echo "kmsg-probe-$(date +%s)" > /dev/kmsg; sync; systemctl reboot'
+# after it is back:
+$SSH 'ls -la /sys/fs/pstore/; cat /sys/fs/pstore/pmsg-ramoops-0; grep -a kmsg-probe /sys/fs/pstore/console-ramoops-0 | tail -1'
+```
+
+- **Pass:** dmesg shows `ramoops: using 0x200000@0x9fde00000` (or similar)
+  and `pstore: Registered ramoops`. After the reboot, `pmsg-ramoops-0`
+  holds the pmsg-probe line, and `console-ramoops-0` holds the
+  kmsg-probe line.
+- **Empty:** repeat P with `exynos2200-r0s-camera-af-pstore-s2d`.
+
+**P2: does a panic reboot by itself and leave a dmesg record?** This
+mirrors what a lockup will do.
+
+```sh
+$SSH 'sync; echo 1 > /proc/sys/kernel/sysrq; sleep 1; echo c > /proc/sysrq-trigger'
+# the phone panics, waits panic=10 s, restarts on its own (no buttons)
+$SSH 'ls -la /sys/fs/pstore/; head -30 /sys/fs/pstore/dmesg-ramoops-0'
+```
+
+- **Pass:** `dmesg-ramoops-0` shows `sysrq: Trigger a crash` and
+  `Kernel panic`, and the phone came back without a button press.
+- **Clear the records** before each real run so old ones don't confuse:
+  `rm /sys/fs/pstore/*`.
+
+**Optional P3:** run P1 again, but reset with Power+Vol- instead of
+`systemctl reboot`. If the probe is then gone, a forced reset doesn't
+keep DRAM, and only P2-style self-restarts leave logs. That is fine with
+the panic parameters.
+
+### 11.3 Run C: the c-platform stage again, now recorded
+
+The same boot as P, with the `pstore-hi` DTB, `$EXTRA` and Wi-Fi
+blacklisted, so no RDDM:
+
+```sh
+scp -i ~/.ssh/omamobile_ed25519 ~/dev/jellespijker/phone/omamobile/device/r0s/tests/s2idle.sh root@172.16.42.1:/root/s2idle.sh
+$SSH 'rm -f /sys/fs/pstore/*; touch /etc/omamobile/gpu-keep-on; systemctl stop neard r0s-modem 2>/dev/null; sh /root/s2idle.sh prep; sync'
+$SSH 'systemd-run --unit=s2i-c3 --collect sh /root/s2idle.sh run c3-platform platform'
+```
+
+`prep` now sets the console loglevel to 8, arms the panics (above) and
+warns if `no_console_suspend` is missing. Run `s2idle.sh done` after a
+successful run to disarm them.
+
+**Wait 3 minutes before touching the buttons.** With the lockup and
+hung-task panics:
+
+- a CPU stuck with interrupts off is caught by the buddy detector in
+  about 10 s;
+- a spinning CPU by the soft-lockup detector in about 20 s;
+- a blocked suspend task by the hung-task detector in 30 s.
+
+Then a panic, a dmesg record and a restart 10 s later. If it is still
+dark after 3 minutes, it is a whole-interconnect hang that even the
+panic CPU can't get through. Reset by hand; the console record may still
+have the lines if P3 passed.
+
+**After it is back:**
+
+```sh
+$SSH 'ls -la /sys/fs/pstore/; for f in /sys/fs/pstore/dmesg-ramoops-*; do echo "== $f"; grep -aE "lockup|hung|panic|Call trace|pc :|lr :|calling|returned" $f | tail -40; done'
+$SSH 'grep -aE "PM:|calling|returned|suspend debug" /sys/fs/pstore/console-ramoops-0 | tail -40'
+```
+
+- **With `pm_async=0` and `pm_print_times`,** the last `calling <device>+`
+  line without a matching `returned` names the device. The panic
+  backtrace, if any, names the function.
+- **Copy the records to the laptop:**
+  `scp -i ~/.ssh/omamobile_ed25519 'root@172.16.42.1:/sys/fs/pstore/*' ~/android/reference/r0s-suspend/`.
+
+### 11.4 What runs only in `platform` (late + noirq), on this kernel
+
+Found by scanning the source for `LATE_`/`NOIRQ_SYSTEM_SLEEP_PM_OPS` and
+`.suspend_late`/`_noirq`/`.resume_early`/`_noirq`. The list keeps the
+objects built in `out-50mp-clean` whose compatible is in the `camera-af`
+DTB, plus the framework steps:
+
+| What | Where | Phase | Can be left out? |
+|---|---|---|---|
+| `dpm_noirq_begin`: `cpuidle_pause()` (C2 off, WFI only), wake IRQ arming (max77705-usbc's `dev_pm_set_wake_irq` from the I2C core), `suspend_device_irqs()` | core | noirq | no |
+| **PCI**: root port (portdrv) and the Wi-Fi function: `pci_save_state`; at resume `pci_restore_state` (LNKCTL/ASPM/L1SS/LTR written back), power-up check | pci core | noirq | **yes: blacklist `pcie_gs201`** (run B1) |
+| **genpd** noirq for every device in an Exynos 2200 domain: power-off refused, nothing written | pmdomain | noirq | no (but inert) |
+| `pinctrl-samsung`: saves and restores CON/DAT/PUD/DRV of every bank of all 10 controllers, EINT con/filter/mask; `exynos_set_wakeup` (no retention: a warning) | built in | late | no |
+| `i2c-exynos5`: marks adapters suspended; resume re-inits each HSI2C | built in | noirq | no |
+| `exynos-usi`: resume rewrites the USI mode (sysreg) and releases USI_CON reset for every USI | built in | resume_noirq | no |
+| `clk-exynos2200` CMU_AUD: `pm_runtime_force_suspend`: saves CMU regs, writes suspend values, gates its clock (skipped if already runtime-suspended) | built in | noirq | indirectly: audio blacklisted (run B5) |
+| `exynos-pmu`: a flag only (s2idle keeps the CPU hint) | built in | noirq | inert |
+| `samsung_tty` (gs101-uart compatible: the BT UART) | built in | noirq | inert unless the port is open |
+| `exynos2200-cp`: returns 0 unless `allow_sleep` | module | noirq | blacklist `exynos2200_cp` (run B4) |
+| `s2mps25-acpm-keys`: `enable_irq_wake(GIC SPI 37)` (GICv3: a flag) | module | late | blacklist (run B2) |
+| the `TEST_PLATFORM` 5 s `mdelay` with device IRQs off | core | — | no |
+
+**Nothing in amdgpu, the cameras, ak7375, CSIS, abox or SLIF runs late or
+noirq.** They can still matter indirectly: their domains, a clock they
+hold, or an interrupt they need during the 5 s.
+
+**Storms can't hang noirq.** After `suspend_device_irqs()`, a non-wake
+IRQ is masked on its first fire. A wake-armed one (SPI 37, gpa0-0,
+gpio-keys) only records a wakeup and is masked. So a PMIC IRQ storm
+can't spin a CPU there. To take the wake paths out for one run anyway,
+use either option (there are no module parameters for this):
+
+- runtime, after boot: `for w in /sys/bus/platform/drivers/s2mps25-acpm-keys/*/power/wakeup /sys/bus/i2c/drivers/max77705-usbc/*/power/wakeup; do echo disabled > $w; done`;
+- or the whole drivers, on the command line:
+  `modprobe.blacklist=s2mps25_acpm_keys,rtc_s2mps25_acpm,max77705_usbc`.
+  The power key stays dead for that boot (Volume Up still works), and USB
+  stays in device mode.
+
+### 11.5 Bisection: one run per boot, cheapest first
+
+Only if run C's pstore doesn't name the device. Each line is an extra
+`R0S_CMDLINE_EXTRA` on top of `$EXTRA`, or a step before `prep`. Repack,
+cycle, then do run C's commands.
+
+| Run | Change | Leaves out |
+|---|---|---|
+| B1 | `modprobe.blacklist=ath11k_pci,ath11k,pcie_gs201,phy_exynos2200_pcie,pci_pwrctrl_pwrseq,pwrseq_qcom_wcn` | the whole PCIe host and HSI1 path (no PCI devices at all) |
+| B2 | B1 + `s2mps25_acpm_keys,rtc_s2mps25_acpm,max77705_usbc` in the blacklist | the new wake IRQs (PMIC TX_MASK, gpa0-0) |
+| B3 | B2 + the camera modules (`gs201_csis,imx374,s5k3k1,s5k2la,s5kgn1,s5kgn3,ak7375,at24,phy_gs201_mipi_dcphy_rx`) | the camera stack, CSIS/ALLCSIS/NOCL1C users |
+| B4 | B3 + `exynos2200_cp,exynos2200_gnss` | modem and GNSS |
+| B5 | B4 + `snd_soc_abox_lite,snd_soc_abox_lite_tone,snd_soc_exynos2200_slif,snd_soc_cs35l41_spi,snd_soc_cs35l41` (check `lsmod` for others) | ABOX, SLIF, amps, CMU_AUD users |
+| B6 | B5 + `touch /etc/omamobile/gpu-off` before reboot | amdgpu |
+| B7 | the initramfs (section 10.4 commands, no modules loaded) | everything but the built-in core |
+
+- **Pass on Bn:** the culprit is in the group Bn added. Go back to B(n-1)
+  and leave out half of that group.
+- **B7 still hangs:** it's the built-in core: pinctrl, HSI2C, USI,
+  CMU_AUD, genpd, cpuidle pause. The next step is a kernel with
+  instrumented callbacks; ask me.
+
+Get the exact module list from the phone for B3 and B5:
+`$SSH 'lsmod | sort'` (or I can do it if you give me the list).
+
+### 11.6 If B1 passes (PCIe is it after all)
+
+With the root port in D0, what's left is the PCI core's noirq save and
+restore on a host whose Wi-Fi endpoint firmware is in RDDM (or blank,
+with ath11k blacklisted from boot). The next kernel step would be
+`pci_dev->skip_bus_pm`/`dev_pm_skip_suspend` for both functions, or
+proper `dw_pcie_suspend_noirq` handling. Run C's pstore log will say
+which.
+
+## 12. Bisection results and the diagnostic kernel (2026-12-08)
+
+**Results (coordinator).** All on `g2e943cfd0d57`, `pm_test=platform`,
+CP off, ath11k blacklisted, panics armed by `prep`:
+
+- **pstore is a dead end.** P1 failed at both 0x9fde00000 and
+  0xfd610000: ramoops registered, but a clean `systemctl reboot` keeps
+  no DRAM content.
+- **Every hang now panics and reboots after 60-70 s.**
+- **VT2 (fbcon) showed "nothing special".**
+- **r1-r4 left out:**
+  - the cameras (r3: none loaded);
+  - audio, NFC, the light and proximity sensors;
+  - `pcie_gs201`, `exynos2200_cpupm`, haptics, touch;
+  - `s2mps25_acpm_keys`, amdgpu, `max77705_usbc`.
+
+  All four runs still hung.
+
+**Reading the timing.** 60-70 s from the hang to the reboot is the
+**hung-task** detector, not a lockup:
+
+- a hung task: 30 s timeout plus up to one more 30 s scan, then
+  `panic=10`;
+- a soft lockup would panic after about 20 s, a hard lockup after about
+  10 s.
+
+So the task doing the suspend is most likely **asleep (D state)**,
+blocked on something that never comes. It is not spinning on a dead bus.
+Typical shapes:
+
+- `suspend_device_irqs()` → `synchronize_irq()` waiting for a threaded
+  IRQ handler that never finishes;
+- a late or noirq callback waiting on a mutex or completion whose owner
+  is frozen, or whose interrupt is now off. For example
+  `i2c_mark_adapter_suspended()` takes the adapter lock while a transfer
+  holds it.
+
+The hung-task report prints that task's stack. We have just never seen
+it:
+
+- **VT2 showed nothing:** fbcon on simpledrm draws through a deferred
+  damage worker, which can't run once `panic()` has stopped the other
+  CPUs. The report printed right before the panic never reached the
+  panel.
+- **pstore lost it:** DRAM isn't kept across the reboot.
+
+**Not excluded yet:** `exynos2200_cp` and `exynos2200_gnss` (bound even
+with the modem service off; neither was blocked in r1-r4),
+`s2mps25_acpm_regulator`, `gpio_s2mps26_acpm`, `clk_acpm`/`sec_acpm`,
+the built-in late/noirq set (§11.4), and the IRQ synchronisation itself.
+
+### 12.1 Run D0: no build, the report on the panel
+
+The kernel already on the phone is enough. Let the detectors **report
+without panicking**: the system stays up, the fbcon worker runs, and the
+hung-task report (with the blocked task's stack and every CPU's
+backtrace) is drawn on the VT.
+
+```sh
+# phone booted as in §11.3 (camera-af DTB, $EXTRA incl. no_console_suspend),
+# then on the phone:
+chvt 2                                   # or Ctrl+Alt+F2 if a keyboard is attached
+sh /root/s2idle.sh done 2>/dev/null; rm -f /run/s2idle/sysctl.saved
+PANICS=0 PANIC_TIMEOUT=0 sh /root/s2idle.sh prep
+setterm -blank 0 -powerdown 0 </dev/tty2 >/dev/tty2 2>&1
+systemd-run --unit=s2i-d0 --collect sh /root/s2idle.sh run d0-platform platform
+```
+
+With the screen on VT2:
+
+- after about 30-60 s, `INFO: task <name>:<pid> blocked for more than
+  30 seconds` appears with a call trace;
+- with `hung_task_all_cpu_backtrace`, the other CPUs' traces follow.
+
+Photograph the whole screen (it scrolls; take several), then reset by
+hand. Look for the suspend task (`systemd-sleep`, `sh` or `rtcwake`) and
+its frames, e.g. `synchronize_irq`, `i2c_mark_adapter_suspended`,
+`mutex_lock`, `wait_for_completion`, `dpm_run_callback` → `<driver
+callback>`.
+
+For a smaller font (more lines), add `fbcon=font:VGA8x8` to `$EXTRA`
+when packing. `CONFIG_FONT_8x8=y` is built in.
+
+### 12.2 Diagnostic kernel `pm/s2idle-diag`
+
+Branch from `camera/50mp-clean` `2e943cfd0`, worktree
+`~/omamobile-kernel/wt/pm-s2idle-diag`, out
+`~/omamobile-kernel/out-s2idle-diag` (build result at the end of this
+section).
+
+| Commit | What |
+|---|---|
+| `8ec1e482c` | the two ramoops DTBs (§11.1; moot now) |
+| `ef1e29c9b` | STK33915: VSYNC sync and on-demand LED (§12.4) |
+| `78846daa1` | **`pm_crumb=`**: PM breadcrumbs in a register that survives the reset (below) |
+
+The r0s config fragment now also enables **`CONFIG_DRM_PANIC`** with
+**`DRM_PANIC_SCREEN="kmsg"`**. simpledrm supports it
+(`drm_sysfb_plane_helper_get_scanout_buffer`), so a panic draws the last
+kmsg lines straight onto the scanout buffer. That works whatever is on
+the screen, Hyprland included, and doesn't depend on any worker. With
+`PANIC_TIMEOUT=0` it stays up until reset; with 10 s there is time for a
+photo.
+
+**`pm_crumb=` breadcrumbs.**
+
+- **What gets written.** Before and after every device PM callback run
+  through `dpm_run_callback()` (all phases, genpd's included), and around
+  `suspend_device_irqs()`, `resume_device_irqs()`, the `TEST_PLATFORM`
+  delay and `s2idle_loop()`, the kernel writes one 32-bit word to the
+  physical register named by `pm_crumb=` and reads it back.
+- **The word.** `code << 24 | (zlib CRC-32 of dev_name() & 0xffffff)`.
+  The codes are in the commit and in `tests/pm-crumb.sh`. A low nibble
+  of 1 means **stuck inside** that device's callback; 0x72 means stuck in
+  `suspend_device_irqs()`.
+- **At boot.** The value left behind is logged (`PM: crumb register
+  ...: last value ...`), kept in `/sys/module/pm/parameters/crumb_last`,
+  and the register is cleared.
+- **Without the parameter,** nothing happens.
+
+**Which register.** It has to survive the reset the panic ends in
+(`emergency_restart`: PMU SWRESET, the same reset as `systemctl reboot`,
+which keeps `reboot-mode` in PMU 0x80c, so the INFORM block is retained
+by design). Stock's sboot owns INFORM 0x80c (our reboot mode) and 0x810
+(stock's reboot command and debug-snapshot scratch bit). Find a spare
+one:
+
+```sh
+scp -i ~/.ssh/omamobile_ed25519 ~/dev/jellespijker/phone/omamobile/device/r0s/tests/pm-crumb.sh root@172.16.42.1:/root/
+$SSH 'bash /root/pm-crumb.sh read'                       # note which offsets read 0
+$SSH 'bash /root/pm-crumb.sh mark 0x800 0x804 0x808 0x814 0x818 0x81c; sync; systemctl reboot'
+# after it is back:
+$SSH 'bash /root/pm-crumb.sh check 0x800 0x804 0x808 0x814 0x818 0x81c; bash /root/pm-crumb.sh read'
+```
+
+- **Pick** the first offset that reads `KEPT`. The script refuses
+  0x80c/0x810 and any register that isn't 0 before marking.
+- **Risk:** sboot might act on an unknown value in an INFORM register
+  (an upload/ramdump flag). The marks are `0xC0DE00xx`, which match no
+  known magic. If the phone boots into upload or download mode instead,
+  leave it with Power+Vol- and drop that offset.
+- **Clean up** after the check: write 0 back with
+  `bash /root/pm-crumb.sh` (the `devmem` helper), or let the diagnostic
+  kernel clear it at boot.
+
+### 12.3 Run D1: the diagnostic kernel (once D0 or the probe calls for it)
+
+```sh
+cd ~/omamobile-kernel
+O=out-s2idle-diag; REL=$(cat $O/include/config/kernel.release)
+CRUMB=0x15860814          # the KEPT offset from the probe, PMU base 0x15860000 + offset
+EXTRA="no_console_suspend modprobe.blacklist=ath11k_pci,ath11k pm_crumb=$CRUMB"
+R0S_DTB=exynos2200-r0s-camera-af R0S_CMDLINE_EXTRA="$EXTRA" ./r0s-pack.sh $O
+R0S_DTB=exynos2200-r0s-camera-af R0S_CMDLINE_EXTRA="$EXTRA" ./r0s-pack-boot.sh $O
+cat $O/modules-$REL.tar.zst | $SSH "cat > /var/tmp/mods.tar.zst && mkdir -p /var/tmp/mx && tar -xf /var/tmp/mods.tar.zst --zstd -C /var/tmp/mx && rm -rf /usr/lib/modules/$REL && mv /var/tmp/mx/$REL /usr/lib/modules/ && depmod $REL && rm -rf /var/tmp/mx /var/tmp/mods.tar.zst && sync && echo modules-installed"
+./r0s-cycle.sh $O
+$SSH 'dmesg | grep -E "crumb register|ramoops"; cat /sys/module/pm/parameters/crumb_last'
+$SSH 'touch /etc/omamobile/gpu-keep-on; systemctl stop neard r0s-modem 2>/dev/null; PANIC_TIMEOUT=10 sh /root/s2idle.sh prep; sync'
+$SSH 'systemd-run --unit=s2i-d1 --collect sh /root/s2idle.sh run d1-platform platform'
+```
+
+- **Watch the panel.** At the panic, the DRM panic screen shows the last
+  kmsg lines (the hung-task report) for 10 s; photograph it. The phone
+  then restarts by itself.
+- **After it is back:**
+
+  ```sh
+  $SSH 'dmesg | grep "crumb register"; bash /root/pm-crumb.sh decode'
+  ```
+
+  `decode` prints the phase, whether it was inside or after the call, and
+  the device whose name matches the hash. For example `suspend_noirq,
+  calling (stuck inside), device: 14f00000.hsi2c` would point at
+  i2c-exynos5 on that bus.
+- **If the panic screen isn't wanted on Hyprland's display,** use
+  `drm.panic_screen=user` (no kmsg). Keep the panel lit during the run
+  (Stay awake), since a dark panel shows nothing either way.
+
+### 12.4 STK33915: the four dots
+
+The dots are the IR LED pulses through the OLED. Commit `ef1e29c9b`
+(in the diagnostic build) does two things:
+
+- **VSYNC sync.** It writes 0x77 = 0x10 after the init table, which is
+  stock's VSYNC sync. Override with `stk3310.stk3a9x_vsync=` (0x00 is
+  free-running; -1 leaves the register as the table left it).
+- **The LED only when needed.**
+  - Without an interrupt (true on r0s: no `interrupts` on the node),
+    proximity is measured **on demand**. ALS runs as before; a read of
+    `in_proximity_raw` switches the `prox_led` supply (gph3-1) and PS on,
+    waits `ps_settle_ms` (50), reads, and a delayed work switches both
+    off `ps_idle_ms` (2000) after the last read. The work runs on the
+    freezable workqueue.
+  - `stk3310.ps_on_demand=0` restores the old always-on behaviour.
+  - A poller that reads faster than every 2 s (iio-sensor-proxy while a
+    client holds proximity, e.g. omamobile-doubletap during a dark tap)
+    keeps it on, as it should.
+- **Check on the running kernel**, before the new build: your runtime
+  `i2cset -f -y 7 0x48 0x77 0x10`. Does it remove the dots? If it only
+  moves them, the on-demand LED is what removes them.
+
+### 12.5 Build of the diagnostic kernel (2026-12-08 20:59)
+
+`pm/s2idle-diag` head `78846daa1` built clean: 0 errors, no warnings in
+the touched files.
+
+- **Release:** `7.3.0-rc6-omamobile-push1-g78846daa1cf3`.
+- **Out dir:** `~/omamobile-kernel/out-s2idle-diag`.
+- **Config:** `CONFIG_DRM_PANIC=y` with `DRM_PANIC_SCREEN="kmsg"`, plus
+  the lockup detectors.
+- **DTBs:** `exynos2200-r0s-camera-af` (and the two pstore variants).
+- **Modules:**
+  `modules-7.3.0-rc6-omamobile-push1-g78846daa1cf3.tar.zst`.
+
+## 13. No screen, no pstore: bisecting the built-in callbacks (2026-12-08)
+
+### 13.1 What the DRM-panic run tells us
+
+- **The kernel was alive at the hang; it is a blocked task, not a dead
+  bus.**
+  - With `panic=10` the phone restarted by itself about 65 s in. With
+    `PANIC_TIMEOUT=0` it hung until a forced reset. So that reset
+    followed the kernel's `panic=` setting: the hung-task panic (30 s
+    timeout plus up to 30 s until the detector's next check, then 10 s),
+    not a hardware watchdog.
+  - **No hardware watchdog in play:**
+    - our DT has no watchdog node, so `s3c2410_wdt` binds nothing;
+    - a watchdog left armed by sboot would also reset the phone during
+      normal use, and it doesn't.
+  - The hung-task detector needs a running CPU, timers and the scheduler.
+    So the suspend task sleeps in D state in a late/noirq callback, or in
+    the platform delay or the resume after it, waiting for something
+    that never comes.
+- **So it is (b): the display doesn't refresh once suspend starts.**
+  - simpledrm writes the panic screen into the framebuffer memory, but
+    the panel doesn't show it. Most likely the command-mode panel isn't
+    triggered any more, or the DECON or its clock is gated by a
+    late/noirq step.
+  - Whatever the cause, the screen is not a channel. Neither is DRAM
+    (§12).
+- **What is left:**
+  - the crumb in a PMU INFORM register (§12.2), which needs a kernel
+    reset (SWRESET), not a forced one (a long-press reset may be a cold
+    PMIC reset that clears the PMU);
+  - a pass/hang result per boot.
+
+### 13.2 What the kernel adds (`pm/s2idle-diag` `dbf48f5dc`)
+
+All knobs are runtime parameters. `s2idle.sh run` sets them from the
+environment for one run and clears them afterwards, so the kernel
+command line doesn't change between tests.
+
+- **`pm.skip`:** glob patterns matched against `dev_name()` and the
+  driver name.
+  - For each matching device, the late suspend + early resume callbacks
+    and/or the noirq suspend + noirq resume callbacks are not called.
+  - A leading `!` inverts the list: `!` alone skips every callback,
+    `!a,b` skips all but a and b.
+  - Each skipped callback is logged as `PM: skip <info>callback of <dev>
+    (<driver>)`. A passing run with `SKIP='!'` therefore lists every
+    device that has a late or noirq callback.
+- **`pm.skip_phases`:** 1 = late/early, 2 = noirq, 3 = both (default).
+  This is the "stop after late" split: `SKIP='!' SKIP_PHASES=2` runs
+  every late callback and no noirq one.
+- **`pm.skip_irqs`:** leaves out `device_wakeup_arm_wake_irqs()` +
+  `suspend_device_irqs()` and their resume counterparts.
+- **`suspend.hang_reset_s`:** a timer over the whole suspend (not
+  counting `s2idle_loop()`).
+  - When it expires, it sets bit 31 of the crumb and calls
+    `emergency_restart()`.
+  - A hang therefore ends in a kernel SWRESET that keeps the INFORM
+    register, with no hand needed.
+  - A reset at that time also proves the timers still ran. If the phone
+    sits there instead, the CPUs are truly stuck (hypothesis (a)).
+- **`s2idle.sh` changes:**
+  - **The marker:** before each sleep, `run` writes
+    `/var/log/s2idle/inflight` (with the knobs) to disk and syncs.
+  - **On return:** if the phone comes back, the marker is renamed to
+    `came-back`.
+  - **`s2idle.sh result`:** prints `HANG: <test>` or `CAME BACK: <test>`
+    and decodes the crumb. `pm-crumb.sh decode` flags a watchdog reset.
+
+### 13.3 Install (once)
+
+The same pack as §12.3, with the new release, plus the INFORM register
+from the §12.2 probe. If the probe hasn't been run, run it first: it is
+one `systemctl reboot`. Without `pm_crumb=` the bisection still works,
+but a hang names no device.
+
+```sh
+cd ~/omamobile-kernel
+O=out-s2idle-diag; REL=$(cat $O/include/config/kernel.release)
+CRUMB=0x158608xx          # the KEPT offset from the 12.2 probe
+EXTRA="no_console_suspend modprobe.blacklist=ath11k_pci,ath11k pm_crumb=$CRUMB"
+R0S_DTB=exynos2200-r0s-camera-af R0S_CMDLINE_EXTRA="$EXTRA" ./r0s-pack.sh $O
+R0S_DTB=exynos2200-r0s-camera-af R0S_CMDLINE_EXTRA="$EXTRA" ./r0s-pack-boot.sh $O
+cat $O/modules-$REL.tar.zst | $SSH "cat > /var/tmp/mods.tar.zst && mkdir -p /var/tmp/mx && tar -xf /var/tmp/mods.tar.zst --zstd -C /var/tmp/mx && rm -rf /usr/lib/modules/$REL && mv /var/tmp/mx/$REL /usr/lib/modules/ && depmod $REL && rm -rf /var/tmp/mx /var/tmp/mods.tar.zst && sync && echo modules-installed"
+./r0s-cycle.sh $O
+T=~/dev/jellespijker/phone/omamobile/device/r0s/tests
+scp -i ~/.ssh/omamobile_ed25519 $T/s2idle.sh $T/pm-crumb.sh root@172.16.42.1:/root/
+$SSH 'uname -r; ls /sys/module/pm/parameters/ /sys/module/suspend/parameters/; dmesg | grep "crumb register"'
+```
+
+The check should list `crumb_last skip skip_irqs skip_phases` and
+`hang_reset_s pm_test_delay`.
+
+### 13.4 One test per boot
+
+Every test is the same three commands. Only the environment changes:
+
+```sh
+# 1. after boot (PANICS=0: the hung-task detector only reports; the suspend
+#    watchdog is the one reset path, so a reset by it proves the timers ran)
+$SSH 'touch /etc/omamobile/gpu-keep-on; systemctl stop neard r0s-modem 2>/dev/null; sh /root/s2idle.sh done >/dev/null; rm -f /run/s2idle/sysctl.saved; PANICS=0 sh /root/s2idle.sh prep; sync'
+# 2. the test (example: T1); HANG_RESET defaults to 45 s
+$SSH "systemd-run --unit=s2i-t1 --collect -E SKIP='!' -E SKIP_PHASES=3 sh /root/s2idle.sh run t1 platform"
+# 3. about 30 s later (PASS) or after the phone has reset itself (HANG):
+$SSH 'sh /root/s2idle.sh result'
+```
+
+- **PASS:** it comes back within about 15 s (the 5 s platform delay plus
+  resume), and `result` says `CAME BACK`. Check `/var/log/s2idle/latest*`
+  for rc=0.
+- **HANG:**
+  - the phone resets itself about 45 s in;
+  - `result` says `HANG: t1 ...` and decodes the crumb, e.g.
+    `suspend_noirq, calling (stuck inside), ... [reset by the suspend
+    watchdog]` plus the device name.
+  - With a crumb, **the very first hang names the device**, and the
+    bisection below is only needed if it doesn't (no crumb register, or
+    the device name is ambiguous).
+- **No reset within 2 min:** the timers are dead too, so it is a real
+  CPU/bus stall after all. Force the reset and say so; the crumb (if the
+  INFORM register survives the forced reset) still names the step.
+
+| Test | Environment | PASS means | HANG means |
+|------|-------------|------------|------------|
+| T1 | `SKIP='!'` | a late or noirq device callback hangs; the `PM: skip` lines in `/var/log/s2idle/t1-*.dmesg` are the candidate list | not a device callback: T1b |
+| T1b | `SKIP='!' SKIP_IRQS=1` | `suspend_device_irqs()` / `resume_device_irqs()` (`synchronize_irq` on a stuck threaded handler) | the platform delay or genpd/cpuidle around it, which is outside device callbacks; report back |
+| T2 | `SKIP='!' SKIP_PHASES=2` (late runs, noirq skipped) | the culprit is in noirq (suspend or resume) | the culprit is in late/early |
+| T3… | `SKIP='!<half of the candidates>' SKIP_PHASES=<from T2>` | the culprit is in the other half | the culprit is in this half |
+
+- **Candidate list from T1:**
+
+  ```sh
+  $SSH "grep -o 'PM: skip .*' /var/log/s2idle/t1-*.dmesg | sort -u"
+  ```
+
+  The expected built-ins: pinctrl-samsung banks, i2c-exynos5 / exynos-usi
+  adapters, the s3c serial port, ufs-exynos, dwc3/exynos-dwc3, the CMU
+  clocks, the genpd power domains (`power domain` callbacks), and the
+  PCIe host.
+- **Halving:** `SKIP='!a,b,c'` runs only a, b and c and skips all the
+  rest. Patterns are globs, so whole families are one token (`*.hsi2c`,
+  `*.pinctrl`, `*ufs*`, `*pcie*`). Thirty-odd candidates need five or six
+  boots.
+- **The power-domain case:** if the last token standing is a genpd
+  domain, `info` reads `power domain`. Then the device itself is fine,
+  and the stuck step is the domain's noirq power-off/on (or its ACPM
+  call).
+- **Turn the knobs off** for normal use: they reset after each `run`,
+  and nothing is set at boot.
+
+### 13.5 Build (2026-12-08 23:50)
+
+- **Branch:** `pm/s2idle-diag` head `dbf48f5dc`, built clean (EXIT=0).
+- **Release:** `7.3.0-rc6-omamobile-push1-gdbf48f5dc080`.
+- **Out dir:** `~/omamobile-kernel/out-s2idle-diag`.
+- **Modules:** `modules-7.3.0-rc6-omamobile-push1-gdbf48f5dc080.tar.zst`.
+- **DTB:** `exynos2200-r0s-camera-af` (unchanged).
+
+## 14. Solved: pinctrl EINT oops; RTC reset re-init (2026-12-09)
+
+- **The hang:** found with `pm.skip`. Seven exynos2200 pin controllers
+  have no `interrupts` in the DT, so `bank->irq_chip`/`soc_priv` stay
+  NULL and `exynos_pinctrl_suspend()` oopses in the suspend task.
+  Fixed by `9660f4e93` (the coordinator's).
+- **The RTC after a flat battery:**
+  - **Symptom:** CTRL read 0x00, and the driver refused the clock (no
+    rtc0).
+  - **Fix (`23c5fb942`):** the driver now redoes the vendor's
+    `s2m_rtc_init_reg()`. The sequence is recovered verbatim from an
+    earlier session's read of the vendor `drivers/rtc/rtc-s2mps25.c` and
+    `rtc-s2mp.h`:
+    1. latch with RUDR, then read CTRL (0x00) and CAPSEL (0x03);
+    2. if CTRL lacks MODEL24 (bit 1) or `CAPSEL & 0xf0 != 0xf0`:
+       - write CTRL = 0x02, then an update with AUDR (bit 4), as the
+         vendor does;
+       - set CAPSEL `|= 0xf0`;
+       - set the stock DT's `init_time`, 2021-01-01 12:00:00 (Friday),
+         with the normal WUDR path.
+  - **Not touched:** WTSR/SMPL. The vendor enables those on every probe
+    from DT (`wtsr_timer_val=3`); that isn't part of the reset path.
+  - **Opt-out:** `rtc_s2mps25_acpm.reset_init=0` brings back the old
+    refusal.
+- **Daily branch:**
+  - **`r0s/daily-next`** (worktree `wt/r0s-daily-next`):
+    `jelle/r0s/daily` (`2e943cfd0`) + the pinctrl fix (`6d14d4fe3`) + the
+    RTC fix (`23c5fb942`).
+  - **Out dir:** `out-r0s-daily-next`, a reflink copy of
+    `out-50mp-clean` built incrementally.
+  - **Also on `pm/s2idle-diag`:** the RTC fix as `7c33c60bf` (not built).
+
+After the first boot with the RTC fix:
+
+```sh
+$SSH 'dmesg | grep -i s2mps25-rtc; dmesg | grep rtc-s2mps25'   # "RTC was reset: ..." once
+$SSH "date -u -s @$(date -u +%s) && hwclock -w -u && hwclock -r && cat /sys/class/rtc/rtc0/time"
+$SSH 'rtcwake -d rtc0 -m no -s 60 && cat /sys/class/rtc/rtc0/wakealarm'   # alarm path works
+```
+
+The next boot should log `control 0x02 ... capsel 0xf?` and no reset
+message.
+
+### 14.1 Build (2026-12-09 08:40)
+
+- **Branch:** `r0s/daily-next` head `23c5fb942`, built clean.
+- **Release:** `7.3.0-rc6-omamobile-push1-g23c5fb942b43`.
+- **Out dir:** `~/omamobile-kernel/out-r0s-daily-next`.
+- **Modules:** `modules-7.3.0-rc6-omamobile-push1-g23c5fb942b43.tar.zst`.
+- **DTB:** `exynos2200-r0s-camera-af`.
