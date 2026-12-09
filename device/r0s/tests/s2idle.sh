@@ -7,6 +7,8 @@
 #
 #   s2idle.sh check                  read-only: wake sources, RTC, domains, risks
 #   s2idle.sh prep                   debug knobs on, journald to RAM, sync
+#                                    (PANIC_TIMEOUT=0 keeps a panic on screen;
+#                                     PANICS=0 only reports lockups/hung tasks)
 #   s2idle.sh run NAME LEVEL [WAKE]  one sleep:
 #        LEVEL  freezer | devices | platform   (pm_test, no real sleep)
 #               freeze                         (real suspend-to-idle)
@@ -15,6 +17,18 @@
 #   s2idle.sh loop N SECONDS         N real sleeps woken by the RTC, stops on
 #                                    the first failure
 #   s2idle.sh done                   journald back to disk, knobs off
+#   s2idle.sh result                 after a reboot: did the last run pass,
+#                                    or hang (and the PM crumb it left)
+#
+# Bisection knobs for run (pm/s2idle-diag kernel, SUSPEND.md section 13), set
+# for that one run and cleared afterwards:
+#   SKIP='glob,glob'   pm.skip: leave out those devices' late/noirq callbacks
+#                      (dev_name or driver name; '!a,b' = all except a,b;
+#                      '!' = all)
+#   SKIP_PHASES=N      1 late+early, 2 noirq, 3 both (default 3)
+#   SKIP_IRQS=1        also leave out suspend_device_irqs()
+#   HANG_RESET=S       reset the phone S s into a stuck suspend (default 45,
+#                      0 off), marking the crumb
 #
 # Detach it from the SSH session, which dies with USB in the sleep:
 #   systemd-run --unit=s2idle-$(date +%s) --collect /root/s2idle.sh run t1 devices
@@ -100,6 +114,26 @@ check() {
 }
 
 prep() {
+  # every PM line to every console, pstore's included (no_console_suspend
+  # on the command line keeps them printing through the sleep)
+  cat /proc/sys/kernel/printk > $L/printk.saved 2>/dev/null
+  echo 8 > /proc/sys/kernel/printk
+  # a stuck CPU or a blocked suspend panics, writes a pstore dmesg record
+  # and restarts by itself (panic=10 in the bootargs); only for the test,
+  # so a slow probe at boot can't panic-loop the phone
+  # PANICS=0: report lockups and hung tasks but don't panic, so the report
+  # stays on a VT (fbcon) to be photographed; reset by hand afterwards
+  pn=${PANICS:-1}
+  save=1; [ -e $L/sysctl.saved ] && save=0	# a second prep keeps the originals
+  for kv in softlockup_panic=$pn hardlockup_panic=$pn hung_task_panic=$pn \
+            hung_task_timeout_secs=30 panic_on_oops=$pn \
+            panic=${PANIC_TIMEOUT:-10} hung_task_all_cpu_backtrace=1 \
+            softlockup_all_cpu_backtrace=1; do
+    f=/proc/sys/kernel/${kv%=*}
+    [ -w $f ] || continue
+    [ $save = 1 ] && echo "${kv%=*} $(cat $f)" >> $L/sysctl.saved
+    echo "${kv#*=}" > $f
+  done
   echo 1 > $P/pm_print_times
   echo 1 > $P/pm_debug_messages 2>/dev/null
   # serialize device callbacks so a hang points at one device
@@ -107,10 +141,16 @@ prep() {
   echo 1 > /proc/sys/kernel/sysrq
   command -v journalctl >/dev/null && journalctl --relinquish-var
   sync
-  log "prep done: pm_print_times=1 pm_async=0, journald in /run, synced"
+  grep -q no_console_suspend /proc/cmdline || log "WARNING: no no_console_suspend on the command line: consoles (pstore too) stop at suspend"
+  log "prep done: printk 8, lockup/hung-task/oops panics on, pm_print_times=1 pm_async=0, journald in /run, synced"
 }
 
 done_() {
+  [ -r $L/printk.saved ] && cut -f1 $L/printk.saved > /proc/sys/kernel/printk
+  if [ -r $L/sysctl.saved ]; then
+    while read k v; do echo "$v" > /proc/sys/kernel/$k; done < $L/sysctl.saved
+    rm -f $L/sysctl.saved
+  fi
   echo 0 > $P/pm_print_times
   echo 0 > $P/pm_debug_messages 2>/dev/null
   echo 1 > $P/pm_async
@@ -123,7 +163,20 @@ done_() {
 run() {	# run NAME LEVEL [WAKE]
   name=$1 level=$2 wake=${3:-key}
   f=$L/$name-$(date +%H%M%S).log
-  log "START $name level=$level wake=$wake"
+  M=/sys/module/pm/parameters
+  knobs=""
+  if [ -w $M/skip ]; then
+    echo "${SKIP:-}" > $M/skip
+    echo "${SKIP_PHASES:-3}" > $M/skip_phases
+    echo "${SKIP_IRQS:-0}" > $M/skip_irqs
+    echo "${HANG_RESET:-45}" > /sys/module/suspend/parameters/hang_reset_s
+    knobs=" skip='$(cat $M/skip)' skip_phases=$(cat $M/skip_phases) skip_irqs=$(cat $M/skip_irqs) hang_reset_s=$(cat /sys/module/suspend/parameters/hang_reset_s)"
+  fi
+  log "START $name level=$level wake=$wake$knobs"
+  # on disk before the sleep: after a hang and reset, 'result' finds it here
+  if [ -d /var/log ] && mkdir -p /var/log/s2idle 2>/dev/null; then
+    echo "$(date '+%F %T') $name level=$level wake=$wake$knobs" > /var/log/s2idle/inflight
+  fi
   dump before "$f.before"
   sync; sync
   echo "$(date +%T) $name: $level, $wake" > "$f"
@@ -142,6 +195,11 @@ run() {	# run NAME LEVEL [WAKE]
     *) log "unknown level $level"; return 2 ;;
   esac
   t1=$(cut -d' ' -f1 /proc/uptime); r1=$(cat /sys/class/rtc/$RTC/since_epoch 2>/dev/null || echo 0)
+  if [ -w $M/skip ]; then
+    echo > $M/skip; echo 0 > $M/skip_irqs
+    echo 0 > /sys/module/suspend/parameters/hang_reset_s
+  fi
+  [ -e /var/log/s2idle/inflight ] && mv /var/log/s2idle/inflight /var/log/s2idle/came-back
   log "END $name rc=$rc uptime +$(awk "BEGIN{print $t1-$t0}")s rtc +$((r1 - r0))s wake_irq=$(cat $P/pm_wakeup_irq 2>/dev/null || echo none)"
   sleep 3	# let resume work (UFS, USB, Wi-Fi) log its lines
   dump after "$f.after"
@@ -171,11 +229,27 @@ case ${1:-} in
   prep) prep ;;
   run) shift; run "$@" ;;
   loop)
-    n=${2:?count} s=${3:?seconds} i=1
-    while [ $i -le "$n" ]; do
-      run "loop$i" freeze "rtc:$s" || { log "loop stopped at $i"; exit 1; }
-      sleep 10; i=$((i + 1))
+    loop_n=${2:?count} loop_s=${3:?seconds} loop_i=1
+    while [ $loop_i -le "$loop_n" ]; do
+      run "loop$loop_i" freeze "rtc:$loop_s" || { log "loop stopped at $loop_i"; exit 1; }
+      sleep 10; loop_i=$((loop_i + 1))
     done ;;
   done) done_ ;;
+  result)
+    if [ -e /var/log/s2idle/inflight ]; then
+      echo "HANG: $(cat /var/log/s2idle/inflight)"
+    elif [ -e /var/log/s2idle/came-back ]; then
+      echo "CAME BACK: $(cat /var/log/s2idle/came-back)"
+      ls -t /var/log/s2idle/*.log 2>/dev/null | head -1 | xargs -r head -2
+    else
+      echo "no run recorded"
+    fi
+    c=$(cat /sys/module/pm/parameters/crumb_last 2>/dev/null)
+    if [ -n "$c" ] && [ "$c" != 0 ]; then
+      bash "$(dirname "$0")/pm-crumb.sh" decode "$c"
+    else
+      echo "crumb: none (no pm_crumb= on the command line, or the register was cleared)"
+    fi
+    echo "boot: $(dmesg | grep -m1 -o 'crumb register.*' || echo 'no crumb line')" ;;
   *) sed -n '2,24p' "$0"; exit 2 ;;
 esac
