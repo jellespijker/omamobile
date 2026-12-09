@@ -17,7 +17,7 @@ optdepends=('omamobile-r0s-modem: the modem processor in airplane mode, for GNSS
             'tuxosk: a swipe keyboard, chosen in Setup > Keyboard')
 provides=(omamobile-device)
 conflicts=(omamobile-device)
-backup=(etc/pacman.d/omamobile-mirrorlist)
+backup=(etc/pacman.d/omamobile-mirrorlist etc/UPower/UPower.conf.d/70-omamobile-r0s.conf)
 install=omamobile-device-r0s.install
 makedepends=(gcc)
 

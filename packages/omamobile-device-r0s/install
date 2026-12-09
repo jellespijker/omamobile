@@ -29,6 +29,7 @@ ln -sfn /dev/null "$destination/etc/systemd/system/systemd-firstboot.service"
 install -Dm644 uwsm/env.d/20-omamobile-r0s-graphics \
   "$destination/usr/share/uwsm/env.d/20-omamobile-r0s-graphics"
 install -Dm644 device.conf "$destination/usr/share/omamobile/device.conf"
+install -Dm644 etc/70-omamobile-r0s-upower.conf "$destination/etc/UPower/UPower.conf.d/70-omamobile-r0s.conf"
 install -Dm644 etc/omamobile-mirrorlist "$destination/etc/pacman.d/omamobile-mirrorlist"
 install -Dm644 LICENSE "$destination/usr/share/licenses/omamobile-device-r0s/LICENSE"
 install -Dm644 version "$destination/usr/share/omamobile/device-r0s/version"
