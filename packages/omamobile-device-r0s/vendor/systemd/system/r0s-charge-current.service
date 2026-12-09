@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+# Raise the charger's fast-charge current from the bootloader's 450 mA.
+[Unit]
+Description=Galaxy S22: charge current
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/r0s-charge-current
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target
